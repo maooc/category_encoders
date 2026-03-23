@@ -78,6 +78,54 @@ scripts. Supported input formats include numpy arrays and pandas dataframes. If 
 columns with object or pandas categorical data type will be encoded. Please see the docs for transformer-specific 
 configuration options.
 
+### Scikit-learn Compatibility
+
+All encoders follow the scikit-learn transformer protocol:
+
+- **`fit()`** returns `self` for method chaining
+- **`transform()`** raises `NotFittedError` if called before `fit()`
+- **`fit_transform()`** is available for convenience
+- **`get_feature_names_out()`** returns output feature names as numpy array
+- **`get_feature_names_in()`** returns input feature names as numpy array
+- **`feature_names_in_`** attribute stores input feature names after fit
+- **`feature_names_out_`** attribute stores output feature names after fit
+- **`n_features_in_`** attribute stores number of input features
+
+#### Target Requirements
+
+- **Unsupervised encoders** (e.g., `OneHotEncoder`, `OrdinalEncoder`) do not require target `y`
+- **Supervised encoders** (e.g., `TargetEncoder`, `CatBoostEncoder`) require target `y` for fitting
+
+Use `encoder.__sklearn_tags__().target_tags.required` to check if an encoder requires a target.
+
+#### Pipeline and ColumnTransformer Integration
+
+Encoders work seamlessly with scikit-learn pipelines:
+
+```python
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from category_encoders import TargetEncoder, OneHotEncoder
+
+# Pipeline example
+pipeline = Pipeline([
+    ('encoder', TargetEncoder(cols=['category'])),
+    ('classifier', RandomForestClassifier())
+])
+
+# ColumnTransformer example
+preprocessor = ColumnTransformer([
+    ('cat', TargetEncoder(), ['cat_col']),
+    ('num', StandardScaler(), ['num_col'])
+])
+```
+
+#### Output Format
+
+Use `return_df` parameter to control output format:
+- `return_df=True` (default): Returns pandas DataFrame with column names
+- `return_df=False`: Returns numpy array
+
 Examples
 --------
 There are two types of encoders: unsupervised and supervised. An unsupervised example:

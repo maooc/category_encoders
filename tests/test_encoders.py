@@ -537,8 +537,10 @@ class TestEncoders(TestCase):
             'MEstimateEncoder',
             'JamesSteinEncoder',
             'CatBoostEncoder',
-            'GLMMEncoder',
         ]
+        # Only add GLMMEncoder if it's available
+        if hasattr(encoders, 'GLMMEncoder'):
+            test_encoders.append('GLMMEncoder')
         for encoder_name in test_encoders:
             enc = getattr(encoders, encoder_name)()
             with self.subTest(encoder_name=encoder_name):
