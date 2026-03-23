@@ -125,6 +125,68 @@ Furthermore, you may benefit from following wrappers:
  * PolynomialWrapper, which extends supervised encoders to support polynomial targets
  * NestedCVWrapper, which helps to prevent overfitting  
 
+**Note:** Wrappers are also fully compatible with scikit-learn's transformer interface and support Pipeline/ColumnTransformer integration, feature name tracking, and output configuration via `set_output()`.
+
+### Scikit-learn Compatibility
+
+All encoders are fully compatible with scikit-learn's transformer interface and support:
+
+**Pipeline Integration:**
+```python
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from category_encoders import OrdinalEncoder
+
+pipeline = Pipeline([
+    ('encoder', OrdinalEncoder(cols=['category_column'])),
+    ('scaler', StandardScaler())
+])
+pipeline.fit(X, y)
+result = pipeline.transform(X)
+```
+
+**ColumnTransformer Integration:**
+```python
+from sklearn.compose import ColumnTransformer
+from category_encoders import OneHotEncoder
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('cat', OneHotEncoder(), ['category_column']),
+        ('num', StandardScaler(), ['numeric_column'])
+    ]
+)
+preprocessor.fit(X, y)
+result = preprocessor.transform(X)
+```
+
+**Feature Names:**
+All encoders support `get_feature_names_out()` and `get_feature_names_in()` methods:
+```python
+encoder = OneHotEncoder(cols=['category_column'])
+encoder.fit(X, y)
+
+# Get input feature names
+input_features = encoder.get_feature_names_in()  # or encoder.feature_names_in_
+
+# Get output feature names
+output_features = encoder.get_feature_names_out()  # or encoder.feature_names_out_
+```
+
+**Output Configuration:**
+Encoders support sklearn's `set_output` API for consistent output types:
+```python
+encoder = OrdinalEncoder(cols=['category_column'])
+encoder.set_output(transform='pandas')  # Always return pandas DataFrame
+encoder.fit(X, y)
+result = encoder.transform(X)  # Returns DataFrame
+```
+
+**Estimator Tags:**
+Encoders implement `__sklearn_tags__()` for proper metadata handling:
+- Unsupervised encoders have `requires_y=False`
+- Supervised encoders have `requires_y=True`
+
 Additional examples and benchmarks can be found in the `examples` directory.
 
 Contributing

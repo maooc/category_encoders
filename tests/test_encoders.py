@@ -540,9 +540,12 @@ class TestEncoders(TestCase):
             'GLMMEncoder',
         ]
         for encoder_name in test_encoders:
-            enc = getattr(encoders, encoder_name)()
+            enc_class = getattr(encoders, encoder_name, None)
+            if enc_class is None:
+                continue  # Skip if encoder is not available (e.g., GLMMEncoder without statsmodels)
             with self.subTest(encoder_name=encoder_name):
-                result = enc.fit_transform(X[['unique_str']], y)
+                enc = enc_class()
+                result = enc.fit_transform(X[['unique_str']], np_y)
                 self.assertTrue(
                     all(result.var() < 0.001),
                     'The unique string column must not be predictive of the label',
