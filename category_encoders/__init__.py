@@ -6,12 +6,14 @@
 
 """
 
+import warnings
+
+# Core encoders (no optional dependencies)
 from category_encoders.backward_difference import BackwardDifferenceEncoder
 from category_encoders.basen import BaseNEncoder
 from category_encoders.binary import BinaryEncoder
 from category_encoders.cat_boost import CatBoostEncoder
 from category_encoders.count import CountEncoder
-from category_encoders.glmm import GLMMEncoder
 from category_encoders.gray import GrayEncoder
 from category_encoders.hashing import HashingEncoder
 from category_encoders.helmert import HelmertEncoder
@@ -54,3 +56,18 @@ __all__ = [
     'SummaryEncoder',
     'RankHotEncoder',
 ]
+
+# Lazy import for encoders with optional dependencies
+_lazy_imports = {
+    'GLMMEncoder': ('category_encoders.glmm', 'GLMMEncoder'),
+}
+
+
+def __getattr__(name):
+    """Lazy import of encoders with optional dependencies."""
+    if name in _lazy_imports:
+        module_name, class_name = _lazy_imports[name]
+        import importlib
+        module = importlib.import_module(module_name)
+        return getattr(module, class_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

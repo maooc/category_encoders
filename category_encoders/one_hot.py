@@ -150,6 +150,7 @@ class OneHotEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         )
         self.ordinal_encoder = self.ordinal_encoder.fit(X)
         self.mapping = self.generate_mapping()
+        self._update_feature_names(X)
 
     def generate_mapping(self) -> list[dict[str, str | pd.DataFrame]] | None:
         """Generate one-hot-encoding mapping.
@@ -314,6 +315,43 @@ class OneHotEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         X = X.reindex(columns=cols)
 
         return X
+
+    def _update_feature_names(self, X):
+        """Update feature names based on the one-hot encoding mapping."""
+        if not self.mapping:
+            self.feature_names_out_ = np.asarray(X.columns.tolist(), dtype=object)
+            return
+        
+        cols = X.columns.tolist()
+        for switch in self.mapping:
+            col = switch.get('col')
+            mod = switch.get('mapping')
+            if col in cols:
+                old_column_index = cols.index(col)
+                cols[old_column_index : old_column_index + 1] = mod.columns.tolist()
+        
+        self.feature_names_out_ = np.asarray(cols, dtype=object)
+
+    def _get_feature_names_out_unsupervised(self, input_features) -> np.ndarray:
+        """Predict output feature names based on input features.
+        
+        This is used during fit() when feature_names_out_ is not yet set but
+        sklearn's set_output wrapper may call get_feature_names_out().
+        """
+        input_features = np.asarray(input_features, dtype=object)
+        
+        if not hasattr(self, 'mapping') or not self.mapping:
+            return input_features
+        
+        cols = input_features.tolist()
+        for switch in self.mapping:
+            col = switch.get('col')
+            mod = switch.get('mapping')
+            if col in cols:
+                old_column_index = cols.index(col)
+                cols[old_column_index : old_column_index + 1] = mod.columns.tolist()
+        
+        return np.asarray(cols, dtype=object)
 
     @staticmethod
     def reverse_dummies(

@@ -423,10 +423,45 @@ class SummaryEncoder(BaseEstimator):
 
     def __sklearn_tags__(self) -> util.EncoderTags:
         """Set scikit transformer tags."""
-        sk_tags = super().__sklearn_tags__()
-        tags = util.EncoderTags.from_sk_tags(sk_tags)
+        try:
+            sk_tags = super().__sklearn_tags__()
+            tags = util.EncoderTags.from_sk_tags(sk_tags)
+        except AttributeError:
+            # Create tags from scratch (when parent class doesn't have __sklearn_tags__)
+            tags = util.EncoderTags(
+                target_tags=util.TargetTags(),
+                input_tags=util.InputTags(),
+                transformer_tags=util.TransformerTags(),
+            )
+            # Base defaults
+            tags.transformer_tags.preserves_dtype = []
+            tags.input_tags.allow_nan = True
+            tags.input_tags.string = True
+            tags.input_tags.categorical = True
+        
         tags.target_tags.required = True
         return tags
+
+    def set_output(self, transform=None, accept_sparse=False):
+        """Set output container.
+        See :term:`set_output` for details.
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of `transform` and `fit_transform`.
+            - `"default"`: Default output format of a transformer
+            - `"pandas"`: DataFrame output
+            - `None`: Transform configuration is unchanged
+        accept_sparse : bool, default=False
+            Whether the transformer accepts sparse input.
+        Returns
+        -------
+        self : estimator
+            Estimator instance.
+        """
+        if transform is not None:
+            self._output_config = {"transform": transform}
+        return self
 
     def fit_transform(self, X: util.X_type, y: util.y_type | None = None):
         """Fit and transform using target.
