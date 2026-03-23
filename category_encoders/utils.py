@@ -17,7 +17,58 @@ from scipy.sparse import csr_matrix
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
 from sklearn.preprocessing import LabelEncoder
-from sklearn.utils import Tags
+
+# sklearn Tags compatibility for different versions
+# First try to import from sklearn
+_Tags_imported = False
+_SK_TAGS_AVAILABLE = False
+
+try:
+    from sklearn.utils import Tags
+    _Tags_imported = True
+    _SK_TAGS_AVAILABLE = True
+except ImportError:
+    try:
+        from sklearn.utils._tags import Tags
+        _Tags_imported = True
+        _SK_TAGS_AVAILABLE = True
+    except ImportError:
+        pass
+
+# If Tags couldn't be imported, define a minimal version using regular classes
+if not _Tags_imported:
+    class InputTags:
+        def __init__(self, allow_nan=False, string=False, categorical=False):
+            self.allow_nan = allow_nan
+            self.string = string
+            self.categorical = categorical
+    
+    class TargetTags:
+        def __init__(self, required=False, one_d_labels=False, two_d_labels=False, 
+                     positive_only=False, multi_output=False, single_output=False):
+            self.required = required
+            self.one_d_labels = one_d_labels
+            self.two_d_labels = two_d_labels
+            self.positive_only = positive_only
+            self.multi_output = multi_output
+            self.single_output = single_output
+    
+    class TransformerTags:
+        def __init__(self, preserves_dtype=None, requires_positive_X=False):
+            self.preserves_dtype = preserves_dtype
+            self.requires_positive_X = requires_positive_X
+    
+    class Tags:
+        def __init__(self, target_tags=None, input_tags=None, transformer_tags=None):
+            self.target_tags = target_tags or TargetTags()
+            self.input_tags = input_tags or InputTags()
+            self.transformer_tags = transformer_tags or TransformerTags()
+
+try:
+    from sklearn.utils._set_output import _wrap_transformer_method, _get_output_config
+except ImportError:
+    _wrap_transformer_method = None
+    _get_output_config = None
 
 __author__ = 'willmcginnis'
 
@@ -347,20 +398,36 @@ def get_docstring_output_shape(in_out_relation: EncodingRelation) -> str:
         return 'M features (M can be anything)'
 
 
-@dataclass
 class EncoderTags(Tags):
     """Custom Tags for encoders."""
 
-    predict_depends_on_y: bool = False
+    def __init__(self, target_tags=None, input_tags=None, transformer_tags=None,
+                 predict_depends_on_y=False, one_to_one_feature_names=False):
+        super().__init__(target_tags=target_tags, input_tags=input_tags, 
+                         transformer_tags=transformer_tags)
+        self.predict_depends_on_y = predict_depends_on_y
+        self.one_to_one_feature_names = one_to_one_feature_names
 
     @classmethod
     def from_sk_tags(cls, tags: Tags) -> EncoderTags:
         """Initialize EncoderTags from given sklearn Tags."""
-        as_dict = {
-            field.name: getattr(tags, field.name)
-            for field in fields(tags)
-        }
-        return cls(**as_dict)
+        if _SK_TAGS_AVAILABLE:
+            # Convert sklearn Tags to our format
+            target_tags = getattr(tags, 'target_tags', None)
+            input_tags = getattr(tags, 'input_tags', None)
+            transformer_tags = getattr(tags, 'transformer_tags', None)
+            return cls(
+                target_tags=target_tags,
+                input_tags=input_tags,
+                transformer_tags=transformer_tags,
+            )
+        else:
+            # Simple attribute copy
+            return cls(
+                target_tags=getattr(tags, 'target_tags', None),
+                input_tags=getattr(tags, 'input_tags', None),
+                transformer_tags=getattr(tags, 'transformer_tags', None),
+            )
 
 class BaseEncoder(BaseEstimator):
     """BaseEstimator class for all encoders.
@@ -380,6 +447,27 @@ class BaseEncoder(BaseEstimator):
     return_df: bool
     supervised: bool
     encoding_relation: EncodingRelation
+    _output_config: dict | None = None
+
+    def __sklearn_tags__(self) -> EncoderTags:
+        """Set scikit transformer tags."""
+        try:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        except (AttributeError, TypeError):
+            # sklearn < 1.4 compatibility: create new tags
+            tags = EncoderTags(
+                target_tags=TargetTags(),
+                input_tags=InputTags(),
+                transformer_tags=TransformerTags(),
+            )
+        
+        # Base defaults - mixins can override these
+        tags.transformer_tags.preserves_dtype = []
+        tags.input_tags.allow_nan = True
+        tags.input_tags.string = True
+        tags.input_tags.categorical = True
+        return tags
 
     INVARIANCE_THRESHOLD = (
         10e-5  # Deprecated: previously used as a variance threshold for invariant detection.
@@ -436,6 +524,35 @@ class BaseEncoder(BaseEstimator):
         self.handle_unknown = handle_unknown
         self.handle_missing = handle_missing
         self._dim = None
+        self._output_config = None
+
+    def set_output(self, transform=None, only_output=False):
+        """Set output container.
+
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of transform and fit_transform.
+
+            - `"default"`: Default output type of the transformer.
+            - `"pandas"`: DataFrame output.
+            - `None`: Defer to the global configuration (see :func:`~sklearn.set_config`).
+
+        only_output : bool, default=False
+            If True, only affects the output of `transform` and `fit_transform` without
+            changing the behavior of other methods.
+
+        Returns
+        -------
+        self : estimator
+            Estimator instance.
+        """
+        if transform is not None and transform not in {"default", "pandas"}:
+            raise ValueError(
+                f"transform must be 'default', 'pandas' or None, got {transform!r}"
+            )
+        self._output_config = {"transform": transform}
+        return self
 
     def fit(self, X: X_type, y: y_type | None = None, **kwargs):
         """Fits the encoder according to X and y.
@@ -456,8 +573,14 @@ class BaseEncoder(BaseEstimator):
         """
         X, y = convert_inputs(X, y)
         self._check_fit_inputs(X, y)
-        self.feature_names_in_ = X.columns.tolist()
-        self.n_features_in_ = len(self.feature_names_in_)
+        
+        # Set feature names in according to sklearn conventions
+        if isinstance(X, pd.DataFrame):
+            self.feature_names_in_ = X.columns.tolist()
+            self.n_features_in_ = len(self.feature_names_in_)
+        else:
+            self.n_features_in_ = X.shape[1]
+            self.feature_names_in_ = [f"x{i}" for i in range(self.n_features_in_)]
 
         if self.__sklearn_tags__().target_tags.required:
             if not is_numeric_dtype(y):
@@ -480,8 +603,25 @@ class BaseEncoder(BaseEstimator):
 
         # for finding invariant columns transform without y (as is done on the test set)
         self.feature_names_out_ = None  # Issue#437
-        X_transformed = self.transform(X, override_return_df=True)
-        self.feature_names_out_ = X_transformed.columns.to_numpy()
+        
+        # Temporarily disable sklearn's pandas output mode to avoid issues
+        # during the internal transform call when feature_names_out_ is not yet set
+        original_output_config = getattr(self, '_output_config', None)
+        self._output_config = None
+        
+        # Use sklearn's config context manager to temporarily disable pandas output
+        try:
+            import sklearn
+            from sklearn import config_context
+            with config_context(transform_output='default'):
+                X_transformed = self.transform(X, override_return_df=True)
+        except (ImportError, TypeError):
+            # Fallback for older sklearn versions without config_context
+            X_transformed = self.transform(X, override_return_df=True)
+        finally:
+            self._output_config = original_output_config
+        
+        self.feature_names_out_ = np.asarray(X_transformed.columns, dtype=object)
 
         # drop all output columns with 0 variance.
         if self.drop_invariant:
@@ -556,26 +696,39 @@ class BaseEncoder(BaseEstimator):
         return self.get_feature_names_out()
 
     def get_feature_names_out(self, input_features=None) -> np.ndarray:
-        """Get the names of all transformed / added columns.
+        """Get output feature names for transformation.
 
-        Note that in sklearn the get_feature_names_out function takes the feature_names_in
-        as an argument and determines the output feature names using the input.
-        A fit is usually not necessary and if so a NotFittedError is raised.
-        We just require a fit all the time and return the fitted output columns.
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Input feature names. If `None`, the feature names from `feature_names_in_`
+            are used. If the estimator is fitted and `feature_names_in_` is not defined,
+            the following input feature names are generated as ["x0", "x1", ..., "x{n_features_in_ - 1}.
 
         Returns
         -------
-        feature_names: np.ndarray
-            A numpy array with all feature names transformed or added.
-            Note: potentially dropped features (because the feature is constant/invariant)
-            are not included!
-
+        feature_names_out : ndarray of str objects
+            Transformed feature names.
         """
         out_feats = getattr(self, 'feature_names_out_', None)
-        if not isinstance(out_feats, np.ndarray):
-            raise NotFittedError('Estimator has to be fitted to return feature names.')
-        else:
-            return out_feats
+        if out_feats is not None:
+            return out_feats.copy()
+        
+        # Not fitted but input_features provided
+        if input_features is not None:
+            input_features = np.asarray(input_features, dtype=object)
+            return self._get_feature_names_out_unsupervised(input_features)
+        
+        # Try to get from feature_names_in_
+        in_feats = getattr(self, 'feature_names_in_', None)
+        if in_feats is not None:
+            return self._get_feature_names_out_unsupervised(in_feats)
+        
+        raise NotFittedError('Estimator has to be fitted to return feature names.')
+
+    def _get_feature_names_out_unsupervised(self, input_features) -> np.ndarray:
+        """Default implementation for unsupervised case, can be overridden by encoders."""
+        return np.asarray(input_features, dtype=object)
 
     def get_feature_names_in(self) -> np.ndarray:
         """Get the names of all input columns present when fitting.
@@ -599,9 +752,22 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
 
     def __sklearn_tags__(self) -> EncoderTags:
         """Set scikit transformer tags."""
-        sk_tags = super().__sklearn_tags__()
-        tags = EncoderTags.from_sk_tags(sk_tags)
+        try:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        except (AttributeError, TypeError):
+            # sklearn < 1.4 compatibility: create new tags
+            tags = EncoderTags(
+                target_tags=TargetTags(),
+                input_tags=InputTags(),
+                transformer_tags=TransformerTags(),
+            )
+        
         tags.target_tags.required = True
+        tags.transformer_tags.preserves_dtype = []
+        tags.input_tags.allow_nan = True
+        tags.input_tags.string = True
+        tags.input_tags.categorical = True
         return tags
 
     def transform(self, X: X_type, y: y_type | None = None, override_return_df: bool = False):
@@ -627,15 +793,50 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
         # first check the type
         X, y = convert_inputs(X, y, deep=True)
         self._check_transform_inputs(X)
-        if y is not None and self.lab_encoder_ is not None:
+        if y is not None and getattr(self, 'lab_encoder_', None) is not None:
             y = pd.Series(self.lab_encoder_.transform(y), index=y.index)
 
         if not list(self.cols):
-            return X
+            return self._wrap_transform_output(X, override_return_df)
 
         X = self._transform(X, y)
 
-        return self._drop_invariants(X, override_return_df)
+        return self._wrap_transform_output(X, override_return_df)
+    
+    def _wrap_transform_output(self, X: pd.DataFrame, override_return_df: bool):
+        """Wrap transform output respecting set_output config."""
+        # Handle invariant columns first
+        if self.drop_invariant and hasattr(self, 'invariant_cols'):
+            X = X.drop(columns=self.invariant_cols, errors='ignore')
+        
+        # Set column names first if returning DataFrame
+        feature_names_out = getattr(self, 'feature_names_out_', None)
+        if feature_names_out is not None:
+            # Ensure feature_names_out matches the actual column count
+            if len(feature_names_out) == len(X.columns):
+                X.columns = feature_names_out
+            else:
+                # Handle mismatch - use actual column names from the DataFrame
+                # This can happen with special encoders like HashingEncoder
+                pass
+        
+        # Handle sklearn set_output API
+        if self._output_config:
+            output_type = self._output_config.get("transform")
+            if output_type == "pandas":
+                return X
+            elif output_type == "default":
+                # Respect return_df setting
+                if self.return_df or override_return_df:
+                    return X
+                else:
+                    return X.to_numpy()
+        
+        # No set_output configured: use our own return_df setting
+        if self.return_df or override_return_df:
+            return X
+        else:
+            return X.to_numpy()
 
     @abstractmethod
     def _transform(self, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame: ...
@@ -653,12 +854,34 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
 class UnsupervisedTransformerMixin(sklearn.base.TransformerMixin):
     """Mixin for Transformers without target information."""
 
-    def transform(self, X: X_type, override_return_df: bool = False):
+    def __sklearn_tags__(self) -> EncoderTags:
+        """Set scikit transformer tags."""
+        try:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        except (AttributeError, TypeError):
+            # sklearn < 1.4 compatibility: create new tags
+            tags = EncoderTags(
+                target_tags=TargetTags(),
+                input_tags=InputTags(),
+                transformer_tags=TransformerTags(),
+            )
+        
+        tags.target_tags.required = False
+        tags.transformer_tags.preserves_dtype = []
+        tags.input_tags.allow_nan = True
+        tags.input_tags.string = True
+        tags.input_tags.categorical = True
+        return tags
+
+    def transform(self, X: X_type, y: y_type | None = None, override_return_df: bool = False):
         """Perform the transformation to new categorical data.
 
         Parameters
         ----------
         X : array-like, shape = [n_samples, n_features]
+        y : array-like, shape = [n_samples] or None
+            Ignored but accepted for API consistency.
         override_return_df : bool
             override self.return_df to force to return a data frame
 
@@ -673,10 +896,45 @@ class UnsupervisedTransformerMixin(sklearn.base.TransformerMixin):
         self._check_transform_inputs(X)
 
         if not list(self.cols):
-            return X
+            return self._wrap_transform_output(X, override_return_df)
 
         X = self._transform(X)
-        return self._drop_invariants(X, override_return_df)
+        return self._wrap_transform_output(X, override_return_df)
+    
+    def _wrap_transform_output(self, X: pd.DataFrame, override_return_df: bool):
+        """Wrap transform output respecting set_output config."""
+        # Handle invariant columns first
+        if self.drop_invariant and hasattr(self, 'invariant_cols'):
+            X = X.drop(columns=self.invariant_cols, errors='ignore')
+        
+        # Set column names first if returning DataFrame
+        feature_names_out = getattr(self, 'feature_names_out_', None)
+        if feature_names_out is not None:
+            # Ensure feature_names_out matches the actual column count
+            if len(feature_names_out) == len(X.columns):
+                X.columns = feature_names_out
+            else:
+                # Handle mismatch - use actual column names from the DataFrame
+                # This can happen with special encoders like HashingEncoder
+                pass
+        
+        # Handle sklearn set_output API
+        if self._output_config:
+            output_type = self._output_config.get("transform")
+            if output_type == "pandas":
+                return X
+            elif output_type == "default":
+                # Respect return_df setting
+                if self.return_df or override_return_df:
+                    return X
+                else:
+                    return X.to_numpy()
+        
+        # No set_output configured: use our own return_df setting
+        if self.return_df or override_return_df:
+            return X
+        else:
+            return X.to_numpy()
 
     @abstractmethod
     def _transform(self, X: pd.DataFrame) -> pd.DataFrame: ...

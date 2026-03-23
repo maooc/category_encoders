@@ -164,7 +164,21 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         self.hash_method = hash_method
 
     def _fit(self, X, y=None, **kwargs):
-        pass
+        self._update_feature_names(X)
+    
+    def _update_feature_names(self, X):
+        """Update feature names for hashing encoding."""
+        cols = X.columns.tolist()
+        new_cols = [f'col_{d}' for d in range(self.n_components)]
+        
+        # Build the result: hash columns first, then non-encoded columns
+        result_cols = []
+        result_cols.extend(new_cols)
+        for col in cols:
+            if col not in self.cols:
+                result_cols.append(col)
+        
+        self.feature_names_out_ = np.asarray(result_cols, dtype=object)
 
     def _transform(self, X, override_return_df=False):
         """Perform the transformation to new categorical data.

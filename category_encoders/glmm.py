@@ -5,12 +5,46 @@ import warnings
 
 import numpy as np
 import pandas as pd
-import statsmodels.formula.api as smf
 from sklearn.utils.random import check_random_state
-from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
 
 import category_encoders.utils as util
 from category_encoders.ordinal import OrdinalEncoder
+
+# Optional dependencies - lazy import to avoid import errors when statsmodels is not available
+_smf_available = None
+_BinomialBayesMixedGLM_available = None
+_smf = None
+_BinomialBayesMixedGLM = None
+
+
+def _import_statsmodels():
+    """Lazy import of statsmodels to avoid import errors at package level."""
+    global _smf_available, _BinomialBayesMixedGLM_available, _smf, _BinomialBayesMixedGLM
+    
+    if _smf_available is None:
+        try:
+            import statsmodels.formula.api as smf
+            from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
+            _smf = smf
+            _BinomialBayesMixedGLM = BinomialBayesMixedGLM
+            _smf_available = True
+            _BinomialBayesMixedGLM_available = True
+        except (ImportError, AttributeError) as e:
+            _smf_available = False
+            _BinomialBayesMixedGLM_available = False
+            _smf = None
+            _BinomialBayesMixedGLM = None
+            raise ImportError(
+                "GLMMEncoder requires the statsmodels package. "
+                "Please install statsmodels using: pip install statsmodels"
+            ) from e
+    # Verify both imports succeeded
+    if _smf is None or _BinomialBayesMixedGLM is None:
+        raise ImportError(
+            "GLMMEncoder requires the statsmodels package. "
+            "Please install statsmodels using: pip install statsmodels"
+        )
+    return _smf, _BinomialBayesMixedGLM
 
 __author__ = 'Jan Motl'
 
@@ -197,6 +231,7 @@ class GLMMEncoder( util.SupervisedTransformerMixin ,util.BaseEncoder):
                 try:
                     with warnings.catch_warnings():
                         warnings.filterwarnings('ignore')
+                        smf, BinomialBayesMixedGLM = _import_statsmodels()
                         if binomial_target:
                             # Classification, returns (regularized) log odds per category as
                             # stored in vc_mean

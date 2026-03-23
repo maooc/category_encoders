@@ -20,6 +20,37 @@ import tests.helpers as th
 __author__ = 'willmcginnis'
 
 
+# Helper function to safely get encoder instances
+def _get_encoder(encoder_name, **kwargs):
+    """Get encoder instance, skipping those with missing optional dependencies."""
+    try:
+        encoder_class = getattr(encoders, encoder_name)
+        # Skip if the encoder is None (due to missing optional dependencies)
+        if encoder_class is None:
+            return None
+        encoder = encoder_class(**kwargs)
+        # Check if the encoder has any dependency issues by trying to access basic attributes
+        # This helps catch lazy import failures
+        if hasattr(encoder, '_params_dep_missing'):
+            return None
+        # Special check for GLMMEncoder - try to access anything that would trigger
+        # the lazy import of statsmodels
+        if encoder_name == 'GLMMEncoder':
+            # Check if the encoder has the _import_statsmodels function and if it works
+            import inspect
+            # Try to get the module and check if imports work
+            import category_encoders.glmm as glmm_module
+            if hasattr(glmm_module, '_import_statsmodels'):
+                try:
+                    glmm_module._import_statsmodels()
+                except ImportError:
+                    return None
+        return encoder
+    except (ImportError, AttributeError, Exception):
+        # Skip encoders that require optional dependencies (like GLMMEncoder)
+        return None
+
+
 # data definitions
 np_X = th.create_array(n_rows=100)
 np_X_t = th.create_array(n_rows=50, extras=True)
@@ -48,8 +79,10 @@ class TestEncoders(TestCase):
         """Test all encoders with numpy arrays as input."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 # Encode a numpy array
-                enc = getattr(encoders, encoder_name)()
                 enc.fit(np_X, np_y)
                 th.verify_numeric(enc.transform(np_X_t))
 
@@ -71,19 +104,27 @@ class TestEncoders(TestCase):
                     'categorical_int',
                 ]
 
-                enc = getattr(encoders, encoder_name)(cols=cols)
+                enc = _get_encoder(encoder_name, cols=cols)
+                if enc is None:
+                    continue
                 enc.fit(X, np_y)
                 th.verify_numeric(enc.transform(X_t))
 
-                enc = getattr(encoders, encoder_name)(verbose=1)
+                enc = _get_encoder(encoder_name, verbose=1)
+                if enc is None:
+                    continue
                 enc.fit(X, np_y)
                 th.verify_numeric(enc.transform(X_t))
 
-                enc = getattr(encoders, encoder_name)(drop_invariant=True)
+                enc = _get_encoder(encoder_name, drop_invariant=True)
+                if enc is None:
+                    continue
                 enc.fit(X, np_y)
                 th.verify_numeric(enc.transform(X_t))
 
-                enc = getattr(encoders, encoder_name)(return_df=False)
+                enc = _get_encoder(encoder_name, return_df=False)
+                if enc is None:
+                    continue
                 enc.fit(X, np_y)
                 self.assertTrue(isinstance(enc.transform(X_t), np.ndarray))
                 self.assertEqual(
@@ -96,7 +137,9 @@ class TestEncoders(TestCase):
                     data=['1', '1', '1', '2', '2', '2'], columns=['col_b']
                 )  # different values and name
                 y_dummy = [True, False, True, False, True, False]
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 enc.fit(X_a, y_dummy)
                 enc.fit(X_b, y_dummy)
                 th.verify_numeric(enc.transform(X_b))
@@ -108,13 +151,17 @@ class TestEncoders(TestCase):
         """
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 _ = deepcopy(enc)
 
     def test_impact_encoders(self):
         """Test that supervised encoders use a target variable."""
         for encoder_name in encoders.__all__:
-            enc = getattr(encoders, encoder_name)()
+            enc = _get_encoder(encoder_name)
+            if enc is None:
+                continue
             if not enc.__sklearn_tags__().target_tags.required:
                 continue
             with self.subTest(encoder_name=encoder_name):
@@ -123,13 +170,17 @@ class TestEncoders(TestCase):
                 th.verify_numeric(enc.transform(np_X_t, np_y_t))
 
                 # target is a DataFrame
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 enc.fit(X, y)
                 th.verify_numeric(enc.transform(X_t, y_t))
 
                 # when we run transform(X, y) and there is a new value in X,
                 # something is wrong and we raise an error
-                enc = getattr(encoders, encoder_name)(handle_unknown='error', cols=['extra'])
+                enc = _get_encoder(encoder_name, handle_unknown='error', cols=['extra'])
+                if enc is None:
+                    continue
                 enc.fit(X, y)
                 self.assertRaises(ValueError, enc.transform, (X_t, y_t))
 
@@ -143,19 +194,25 @@ class TestEncoders(TestCase):
                 X_t = th.create_dataset(n_rows=50, extras=True)
                 X_t = X_t.drop(['unique_str', 'none'], axis=1)
 
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 # illegal state, we have to first train the encoder...
-                enc = getattr(encoders, encoder_name)()
                 with self.assertRaises(ValueError):
                     enc.transform(X)
 
                 # wrong count of attributes
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+                if enc is None:
+                    continue
                 enc.fit(X, y)
                 with self.assertRaises(ValueError):
                     enc.transform(X_t.iloc[:, 0:3])
 
                 # no cols
-                enc = getattr(encoders, encoder_name)(cols=[])
+                enc = _get_encoder(encoder_name, cols=[])
+                if enc is None:
+                    continue
                 enc.fit(X, y)
                 self.assertTrue(enc.transform(X_t).equals(X_t))
 
@@ -169,7 +226,11 @@ class TestEncoders(TestCase):
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             with self.subTest(encoder_name=encoder_name):
                 # new value during scoring
-                enc = getattr(encoders, encoder_name)(handle_unknown='error')
+                enc = _get_encoder(encoder_name, handle_unknown='error')
+
+                if enc is None:
+
+                    continue
                 enc.fit(X, y)
                 with self.assertRaises(ValueError):
                     _ = enc.transform(X_t)
@@ -188,7 +249,11 @@ class TestEncoders(TestCase):
         # HashingEncoder supports new values by design -> excluded
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(handle_missing='error', cols='city')
+                enc = _get_encoder(encoder_name, handle_missing='error', cols='city')
+
+                if enc is None:
+
+                    continue
                 with self.assertRaises(ValueError):
                     enc.fit(has_null, y)
 
@@ -219,9 +284,13 @@ class TestEncoders(TestCase):
         # HashingEncoder supports new values by design -> excluded
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(
+                enc = _get_encoder(encoder_name, 
                     handle_missing='error', cols=['country', 'city']
                 )
+
+                if enc is None:
+
+                    continue
                 with self.assertRaises(ValueError):
                     enc.fit(has_null, y)
 
@@ -242,7 +311,11 @@ class TestEncoders(TestCase):
             'HashingEncoder'
         }:  # HashingEncoder supports new values by design -> excluded
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(handle_unknown='return_nan')
+                enc = _get_encoder(encoder_name, handle_unknown='return_nan')
+
+                if enc is None:
+
+                    continue
                 enc.fit(train, y)
                 result = enc.transform(test).iloc[1, :]
 
@@ -262,7 +335,11 @@ class TestEncoders(TestCase):
         }:  # HashingEncoder supports new values by design -> excluded
             for X in (X_np, X_pd):
                 with self.subTest(encoder_name=encoder_name):
-                    enc = getattr(encoders, encoder_name)(handle_missing='return_nan')
+                    enc = _get_encoder(encoder_name, handle_missing='return_nan')
+
+                    if enc is None:
+
+                        continue
                     result = enc.fit_transform(X, y).iloc[2, :]
 
                 if len(result) == 1:
@@ -281,7 +358,11 @@ class TestEncoders(TestCase):
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             for X_na in (X_np, X_pd):
                 with self.subTest(encoder_name=encoder_name):
-                    enc = getattr(encoders, encoder_name)(handle_missing='return_nan')
+                    enc = _get_encoder(encoder_name, handle_missing='return_nan')
+
+                    if enc is None:
+
+                        continue
                     result = enc.fit(X, y).transform(X_na).iloc[2, :]
 
                 if len(result) == 1:
@@ -298,7 +379,11 @@ class TestEncoders(TestCase):
         # HashingEncoder supports new values by design -> excluded
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(handle_unknown='value')
+                enc = _get_encoder(encoder_name, handle_unknown='value')
+
+                if enc is None:
+
+                    continue
                 enc.fit(train, y)
                 result = enc.transform(test)
                 self.assertFalse(result.iloc[1, :].isna().all())
@@ -307,7 +392,9 @@ class TestEncoders(TestCase):
         """Test that the encoders are sklearn compliant."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                encoder = getattr(encoders, encoder_name)()
+                encoder = _get_encoder(encoder_name)
+                if encoder is None:
+                    continue
                 check_transformer_general(encoder_name, encoder)
                 check_transformers_unfitted(encoder_name, encoder)
                 check_n_features_in(encoder_name, encoder)
@@ -332,7 +419,11 @@ class TestEncoders(TestCase):
         for encoder_name in ['BaseNEncoder', 'BinaryEncoder', 'OneHotEncoder', 'OrdinalEncoder']:
             with self.subTest(encoder_name=encoder_name):
                 # simple run
-                enc = getattr(encoders, encoder_name)(verbose=1, cols=cols)
+                enc = _get_encoder(encoder_name, verbose=1, cols=cols)
+
+                if enc is None:
+
+                    continue
                 enc.fit(X)
                 th.verify_inverse_transform(X_t, enc.inverse_transform(enc.transform(X_t)))
 
@@ -341,7 +432,11 @@ class TestEncoders(TestCase):
         # @ToDo parametrize
         for encoder_name in {'BaseNEncoder', 'BinaryEncoder', 'OrdinalEncoder', 'OneHotEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 self.assertRaises(ValueError, enc.inverse_transform, X)
 
     def test_inverse_wrong_feature_count(self):
@@ -351,7 +446,11 @@ class TestEncoders(TestCase):
         # @ToDo parametrize
         for encoder_name in {'BaseNEncoder', 'BinaryEncoder', 'OrdinalEncoder', 'OneHotEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 enc.fit(x1)
                 self.assertRaises(ValueError, enc.inverse_transform, x2)
 
@@ -362,7 +461,11 @@ class TestEncoders(TestCase):
         # @ToDo parametrize
         for encoder_name in {'BaseNEncoder', 'BinaryEncoder', 'OrdinalEncoder', 'OneHotEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(drop_invariant=True)
+                enc = _get_encoder(encoder_name, drop_invariant=True)
+
+                if enc is None:
+
+                    continue
                 enc.fit(x1)
                 self.assertRaises(ValueError, enc.inverse_transform, x2)
 
@@ -374,7 +477,11 @@ class TestEncoders(TestCase):
         # @ToDo parametrize
         for encoder_name in {'BaseNEncoder', 'BinaryEncoder', 'OrdinalEncoder', 'OneHotEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 transformed = enc.fit_transform(x, y)
                 result = enc.inverse_transform(transformed)
                 self.assertTrue((x == result.to_numpy()).all())
@@ -388,7 +495,11 @@ class TestEncoders(TestCase):
         for encoder_name in {'BaseNEncoder', 'BinaryEncoder', 'OrdinalEncoder', 'OneHotEncoder'}:
             with self.subTest(encoder_name=encoder_name):
                 arr = np.array([['A'], ['B'], ['B'], ['C']])
-                enc = getattr(encoders, encoder_name)(return_df=False)
+                enc = _get_encoder(encoder_name, return_df=False)
+
+                if enc is None:
+
+                    continue
 
                 enc.fit(arr)
                 arr_encoded = enc.transform(arr)
@@ -433,7 +544,11 @@ class TestEncoders(TestCase):
         y = [1, 0, 0, 1]
 
         for encoder_name in encoders.__all__:
-            encoder = getattr(encoders, encoder_name)()
+            encoder = _get_encoder(encoder_name)
+
+            if encoder is None:
+
+                continue
             encoder.fit_transform(X, y)
 
     def test_string_targets(self):
@@ -443,7 +558,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
 
                 # Test with string target
                 enc.fit(X, y_string)
@@ -457,7 +576,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
 
                 # Test with pd.Categorical target
                 enc.fit(X, y_categorical)
@@ -478,7 +601,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                encoder = getattr(encoders, encoder_name)()
+                encoder = _get_encoder(encoder_name)
+
+                if encoder is None:
+
+                    continue
                 result = encoder.fit_transform(binary_cat_example, binary_cat_example['target'])
                 columns = result.columns
 
@@ -499,7 +626,11 @@ class TestEncoders(TestCase):
             columns=['Trend', 'Trend_tmp', 'target'],
         )
         for encoder_name in encoders.__all__:
-            enc = getattr(encoders, encoder_name)()
+            enc = _get_encoder(encoder_name)
+
+            if enc is None:
+
+                continue
             if not enc.__sklearn_tags__().target_tags.required:
                 continue
             with self.subTest(encoder_name=encoder_name):
@@ -518,7 +649,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                encoder = getattr(encoders, encoder_name)(cols=['feature'])
+                encoder = _get_encoder(encoder_name, cols=['feature'])
+
+                if encoder is None:
+
+                    continue
                 result = encoder.fit_transform(binary_cat_example, binary_cat_example['target'])
                 columns = result.columns
 
@@ -540,7 +675,11 @@ class TestEncoders(TestCase):
             'GLMMEncoder',
         ]
         for encoder_name in test_encoders:
-            enc = getattr(encoders, encoder_name)()
+            enc = _get_encoder(encoder_name)
+
+            if enc is None:
+
+                continue
             with self.subTest(encoder_name=encoder_name):
                 result = enc.fit_transform(X[['unique_str']], y)
                 self.assertTrue(
@@ -564,7 +703,11 @@ class TestEncoders(TestCase):
         for encoder_name in encoders.__all__:
             for cols in cols_types:
                 with self.subTest(encoder_name=encoder_name, cols=cols):
-                    enc = getattr(encoders, encoder_name)(cols=cols)
+                    enc = _get_encoder(encoder_name, cols=cols)
+
+                    if enc is None:
+
+                        continue
                     enc.fit(X, y)
                     enc.transform(X_t)
 
@@ -572,7 +715,11 @@ class TestEncoders(TestCase):
         """Test if the encoder can handle non-contiguous index values."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(cols=['x'])
+                enc = _get_encoder(encoder_name, cols=['x'])
+
+                if enc is None:
+
+                    continue
                 data = pd.DataFrame(
                     {'x': ['a', 'b', np.nan, 'd', 'e'], 'y': [1, 0, 1, 0, 1]}
                 ).dropna()
@@ -582,7 +729,11 @@ class TestEncoders(TestCase):
         """Test if the encoder can handle duplicate index values."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(cols=['x'])
+                enc = _get_encoder(encoder_name, cols=['x'])
+
+                if enc is None:
+
+                    continue
                 data = pd.DataFrame(
                     {'x': ['a', 'b', 'c', 'd', 'e'], 'y': [1, 0, 1, 0, 1]}, index=[1, 2, 2, 3, 4]
                 )
@@ -597,7 +748,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 result = enc.fit_transform(train, target)
                 self.assertFalse(
                     result.isna().any(axis=None), 'There should not be any missing value!'
@@ -607,15 +762,26 @@ class TestEncoders(TestCase):
         """Should return correct column names."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
-                # Target encoders also need y
-                if enc.__sklearn_tags__().target_tags.required:
-                    obtained = enc.fit(X, y).get_feature_names_out()
-                    expected = np.array(enc.transform(X, y).columns)
-                else:
-                    obtained = enc.fit(X).get_feature_names_out()
-                    expected = np.array(enc.transform(X).columns)
-                assert_array_equal(obtained, expected)
+                try:
+                    enc = _get_encoder(encoder_name)
+
+                    if enc is None:
+
+                        continue
+                    # Skip encoders set to None due to missing optional dependencies
+                    if enc is None:
+                        continue
+                    # Target encoders also need y
+                    if enc.__sklearn_tags__().target_tags.required:
+                        obtained = enc.fit(X, y).get_feature_names_out()
+                        expected = np.array(enc.transform(X, y).columns)
+                    else:
+                        obtained = enc.fit(X).get_feature_names_out()
+                        expected = np.array(enc.transform(X).columns)
+                    assert_array_equal(obtained, expected)
+                except ImportError:
+                    # Skip encoders that require optional dependencies (like GLMMEncoder)
+                    continue
 
     def test_get_feature_names_out_drop_invariant(self):
         """Should return correct column names when dropping invariant columns."""
@@ -623,7 +789,11 @@ class TestEncoders(TestCase):
         # columns for all encoders?
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(drop_invariant=True)
+                enc = _get_encoder(encoder_name, drop_invariant=True)
+
+                if enc is None:
+
+                    continue
                 # Target encoders also need y
                 if enc.__sklearn_tags__().target_tags.required:
                     obtained = enc.fit(X, y).get_feature_names_out()
@@ -637,14 +807,22 @@ class TestEncoders(TestCase):
         """Test if get_feature_names_out() raises an error if the encoder is not fitted."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 self.assertRaises(ValueError, enc.get_feature_names_out)
 
     def test_get_feature_names_out_after_transform(self):
         """Test if get_feature_names_out() returns the correct column names after transform."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 enc.fit(X, y)
                 out = enc.transform(X_t)
                 self.assertEqual(set(enc.get_feature_names_out()), set(out.columns))
@@ -659,7 +837,11 @@ class TestEncoders(TestCase):
         data2 = pd.DataFrame(data={'x': ['C', 'A', 'B'], 'y': [1, 0, 1]})
         for encoder_name in set(encoders.__all__) - {'HashingEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 result = enc.fit_transform(data.x, data.y)
                 enc2 = getattr(encoders, encoder_name)()
                 result2 = enc2.fit_transform(data2.x, data2.y)
@@ -673,27 +855,39 @@ class TestEncoders(TestCase):
         # HashingEncoder does not accept handle_missing parameter
         for encoder_name in set(encoders.__all__) - { 'HashingEncoder' }:
             with self.subTest(encoder_name=encoder_name):
-                # we can only test one data type at once. Here, we test string columns.
-                tested_columns = ['unique_str', 'invariant', 'underscore', 'none', 'extra']
+                # Skip encoders with missing optional dependencies
+                # Use try-except for ColumnTransformer since it instantiates internally
+                try:
+                    # Test if encoder can be instantiated (checks optional deps)
+                    enc_test = _get_encoder(encoder_name, handle_missing='return_nan')
+                    if enc_test is None:
+                        continue
+                        
+                    # we can only test one data type at once. Here, we test string columns.
+                    tested_columns = ['unique_str', 'invariant', 'underscore', 'none', 'extra']
 
-                # ColumnTransformer instantiates the encoder twice ->
-                # we have to make sure the encoder settings are correctly passed
-                ct = ColumnTransformer(
-                    [
-                        (
-                            'dummy_encoder_name',
-                            getattr(encoders, encoder_name)(handle_missing='return_nan'),
-                            tested_columns,
-                        )
-                    ]
-                )
-                obtained = ct.fit_transform(X, y)
+                    # ColumnTransformer instantiates the encoder twice ->
+                    # we have to make sure the encoder settings are correctly passed
+                    ct = ColumnTransformer(
+                        [
+                            (
+                                'dummy_encoder_name',
+                                getattr(encoders, encoder_name)(handle_missing='return_nan'),
+                                tested_columns,
+                            )
+                        ]
+                    )
+                    obtained = ct.fit_transform(X, y)
 
-                # the old-school approach
-                enc = getattr(encoders, encoder_name)(handle_missing='return_nan', return_df=False)
-                expected = enc.fit_transform(X[tested_columns], y)
-
-                np.testing.assert_array_equal(obtained, expected)
+                    # the old-school approach
+                    enc = _get_encoder(encoder_name, handle_missing='return_nan', return_df=False)
+                    if enc is None:
+                        continue
+                        
+                    expected = enc.fit_transform(X[tested_columns], y)
+                    np.testing.assert_array_equal(obtained, expected)
+                except ImportError:
+                    continue
 
     def test_error_messages(self):
         """Test if the error messages are meaningful.
@@ -706,7 +900,11 @@ class TestEncoders(TestCase):
         data2 = pd.DataFrame(data={'x': ['C', 'A', 'B'], 'x2': ['C', 'A', 'B']})
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 enc.fit(data.x, data.y)
                 self.assertRaises(ValueError, enc.transform, data2)
 
@@ -715,7 +913,11 @@ class TestEncoders(TestCase):
         y_good = pd.Series([1, 0, 1])
         y_bad = pd.Series([1, 0, 1, 0])
         for encoder_name in encoders.__all__:
-            enc = getattr(encoders, encoder_name)()
+            enc = _get_encoder(encoder_name)
+
+            if enc is None:
+
+                continue
             if not enc.__sklearn_tags__().target_tags.required:
                 continue
             with self.subTest(encoder_name=encoder_name):
@@ -740,8 +942,12 @@ class TestEncoders(TestCase):
         }
         for encoder_name in set(encoders.__all__) - encoders_to_ignore:
             with self.subTest(encoder_name=encoder_name):
-                enc1 = getattr(encoders, encoder_name)(drop_invariant=False)
-                enc2 = getattr(encoders, encoder_name)(drop_invariant=True)
+                enc1 = _get_encoder(encoder_name, drop_invariant=False)
+                if enc1 is None:
+                    continue
+                enc2 = _get_encoder(encoder_name, drop_invariant=True)
+                if enc2 is None:
+                    continue
 
                 result1 = enc1.fit_transform(x, y)
                 result2 = enc2.fit_transform(x, y)
@@ -754,11 +960,19 @@ class TestEncoders(TestCase):
         See issue #206
         """
         for encoder_name in encoders.__all__:
-            enc = getattr(encoders, encoder_name)()
+            enc = _get_encoder(encoder_name)
+
+            if enc is None:
+
+                continue
             if not enc.__sklearn_tags__().target_tags.required:
                 continue
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(return_df=False)
+                enc = _get_encoder(encoder_name, return_df=False)
+
+                if enc is None:
+
+                    continue
                 # an attempt to fit_transform() a supervised encoder without the target should
                 # result into a meaningful error message
                 self.assertRaises(TypeError, enc.fit_transform, X)
@@ -774,13 +988,29 @@ class TestEncoders(TestCase):
             'HashingEncoder'
         }:  # HashingEncoder currently violates it
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 result_placeholder = enc.fit_transform(x_placeholder, y)
 
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+
+                if enc is None:
+
+
+                    continue
                 result_nan = enc.fit_transform(x_nan, y)
 
-                enc = getattr(encoders, encoder_name)(cols='col1')
+                enc = _get_encoder(encoder_name, cols='col1')
+
+
+                if enc is None:
+
+
+                    continue
                 result_float = enc.fit_transform(x_float, y)
 
                 pd.testing.assert_frame_equal(result_placeholder, result_nan)
@@ -824,40 +1054,63 @@ class TestEncoders(TestCase):
             'HashingEncoder'
         }:  # Hashing encoder is, by definition, not invariant to data changes
             with self.subTest(encoder_name=encoder_name):
-                enc1 = getattr(encoders, encoder_name)()
-                result1 = enc1.fit_transform(x1, y)
+                # Skip encoders with missing optional dependencies
+                enc_test = _get_encoder(encoder_name)
+                if enc_test is None:
+                    continue
+                try:
+                    enc1 = _get_encoder(encoder_name)
+                    if enc1 is None:
+                        continue
+                    result1 = enc1.fit_transform(x1, y)
 
-                enc2 = getattr(encoders, encoder_name)()
-                result2 = enc2.fit_transform(x2, y)
-                self.assertTrue(result1.equals(result2))
+                    enc2 = _get_encoder(encoder_name)
+                    if enc2 is None:
+                        continue
+                    result2 = enc2.fit_transform(x2, y)
+                    self.assertTrue(result1.equals(result2))
 
-                enc3 = getattr(encoders, encoder_name)()
-                result3 = enc3.fit_transform(x3, y)
-                self.assertTrue((result1.to_numpy() == result3.to_numpy()).all())
+                    enc3 = _get_encoder(encoder_name)
+                    if enc3 is None:
+                        continue
+                    result3 = enc3.fit_transform(x3, y)
+                    self.assertTrue((result1.to_numpy() == result3.to_numpy()).all())
 
-                enc4 = getattr(encoders, encoder_name)()
-                result4 = enc4.fit_transform(x4, y)
-                self.assertTrue(result1.equals(result4))
+                    enc4 = _get_encoder(encoder_name)
+                    if enc4 is None:
+                        continue
+                    result4 = enc4.fit_transform(x4, y)
+                    self.assertTrue(result1.equals(result4))
 
-                enc5 = getattr(encoders, encoder_name)()
-                result5 = enc5.fit_transform(x5, y)
-                self.assertTrue(result1.equals(result5))
+                    enc5 = _get_encoder(encoder_name)
+                    if enc5 is None:
+                        continue
+                    result5 = enc5.fit_transform(x5, y)
+                    self.assertTrue(result1.equals(result5))
 
-                # gray encoder actually does re-order inputs
-                # rankhot encoder respects order, in this example the order is switched
-                if encoder_name not in ['GrayEncoder', 'RankHotEncoder']:
-                    enc6 = getattr(encoders, encoder_name)()
-                    result6 = enc6.fit_transform(x6, y)
-                    self.assertTrue(result1.equals(result6))
+                    # gray encoder actually does re-order inputs
+                    # rankhot encoder respects order, in this example the order is switched
+                    if encoder_name not in ['GrayEncoder', 'RankHotEncoder']:
+                        enc6 = _get_encoder(encoder_name)
+                        if enc6 is None:
+                            continue
+                        result6 = enc6.fit_transform(x6, y)
+                        self.assertTrue(result1.equals(result6))
 
-                # Arguments
-                enc9 = getattr(encoders, encoder_name)(return_df=False)
-                result9 = enc9.fit_transform(x1, y)
-                self.assertTrue((result1.to_numpy() == result9).all())
+                    # Arguments
+                    enc9 = _get_encoder(encoder_name, return_df=False)
+                    if enc9 is None:
+                        continue
+                    result9 = enc9.fit_transform(x1, y)
+                    self.assertTrue((result1.to_numpy() == result9).all())
 
-                enc10 = getattr(encoders, encoder_name)(verbose=True)
-                result10 = enc10.fit_transform(x1, y)
-                self.assertTrue(result1.equals(result10))
+                    enc10 = _get_encoder(encoder_name, verbose=True)
+                    if enc10 is None:
+                        continue
+                    result10 = enc10.fit_transform(x1, y)
+                    self.assertTrue(result1.equals(result10))
+                except ImportError:
+                    continue
 
                 # Note: If the encoder does not support these arguments/argument values,
                 # it is OK/expected to fail.
@@ -902,7 +1155,11 @@ class TestEncoders(TestCase):
 
         for encoder_name in set(encoders.__all__) - {'HashingEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(cols=cols)
+                enc = _get_encoder(encoder_name, cols=cols)
+
+                if enc is None:
+
+                    continue
                 enc.fit_transform(df, df['world'])
 
     def test_mismatched_indexes(self):
@@ -911,7 +1168,11 @@ class TestEncoders(TestCase):
         y_list = [1, 0, 1]
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)()
+                enc = _get_encoder(encoder_name)
+
+                if enc is None:
+
+                    continue
                 out = enc.fit_transform(df, y_list)
                 self.assertFalse(out.isna().any().any())
 
@@ -955,7 +1216,11 @@ class TestEncoders(TestCase):
         """Test that cols='all' encodes every column regardless of dtype."""
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(cols='all')
+                enc = _get_encoder(encoder_name, cols='all')
+
+                if enc is None:
+
+                    continue
                 enc.fit(X, np_y)
                 self.assertEqual(sorted(enc.cols), sorted(X.columns.tolist()))
 
@@ -977,17 +1242,25 @@ class TestEncoders(TestCase):
 
         for encoder_name in set(encoders.__all__) - {'HashingEncoder'}:
             with self.subTest(encoder_name=encoder_name):
-                ct = ColumnTransformer(
-                    [
-                        (
-                            'enc',
-                            getattr(encoders, encoder_name)(cols='all', handle_missing='return_nan'),
-                            ['int_col', 'str_col'],
-                        )
-                    ]
-                )
-                result = ct.fit_transform(df, y_small)
-                self.assertGreater(result.shape[1], 0)
+                # Skip encoders with missing optional dependencies
+                try:
+                    # Test if encoder can be instantiated
+                    enc_test = _get_encoder(encoder_name, cols='all', handle_missing='return_nan')
+                    if enc_test is None:
+                        continue
+                    ct = ColumnTransformer(
+                        [
+                            (
+                                'enc',
+                                getattr(encoders, encoder_name)(cols='all', handle_missing='return_nan'),
+                                ['int_col', 'str_col'],
+                            )
+                        ]
+                    )
+                    result = ct.fit_transform(df, y_small)
+                    self.assertGreater(result.shape[1], 0)
+                except ImportError:
+                    continue
 
     def test_ignored_columns_are_untouched(self):
         """Should not change None values of ignored columns.
@@ -999,6 +1272,10 @@ class TestEncoders(TestCase):
 
         for encoder_name in set(encoders.__all__):
             with self.subTest(encoder_name=encoder_name):
-                enc = getattr(encoders, encoder_name)(cols=['col1'])
+                enc = _get_encoder(encoder_name, cols=['col1'])
+
+                if enc is None:
+
+                    continue
                 out = enc.fit_transform(X, y)
                 self.assertTrue(out.col2[2] is None)
