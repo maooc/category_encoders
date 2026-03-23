@@ -1,3 +1,18 @@
+v.2.10.0
+========
+
+* Enhancement: Improved scikit-learn compatibility across all encoders
+  * Unified estimator/transformer protocol behavior for all encoders
+  * Enhanced Pipeline and ColumnTransformer compatibility
+  * Improved feature name management with consistent `get_feature_names_out()` and `get_feature_names_in()` methods
+  * Unified DataFrame/ndarray output behavior via `return_df` parameter
+  * Aligned with new scikit-learn estimator metadata tags (`__sklearn_tags__`)
+  * Added `feature_names_in_`, `feature_names_out_`, and `n_features_in_` attributes
+  * Ensured `fit()` returns `self` for method chaining
+  * Proper `NotFittedError` raised when `transform()` called before `fit()`
+  * Wrapper classes (`PolynomialWrapper`, `NestedCVWrapper`) now fully support feature name management
+  * Added comprehensive tests for sklearn compatibility
+
 v.2.9.0
 =======
 

@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import copy
 
+import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.model_selection import StratifiedKFold
 
-import category_encoders as encoders
-from category_encoders import utils
+# Use relative import to avoid circular imports
+from category_encoders import utils as utils_module
+
+# Delayed import to avoid circular imports
+encoders = None
+
+def _get_encoders():
+    global encoders
+    if encoders is None:
+        import category_encoders as encoders
+    return encoders
 
 
 class PolynomialWrapper(BaseEstimator, TransformerMixin):
@@ -82,20 +92,25 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
     None
     """
 
-    def __init__(self, feature_encoder: utils.BaseEncoder):
+    def __init__(self, feature_encoder: utils_module.BaseEncoder):
         """Init the polynomial wrapper."""
-        self.feature_encoder: utils.BaseEncoder = feature_encoder
-        self.feature_encoders: dict[str, utils.BaseEncoder] = {}
-        self.label_encoder: encoders.OneHotEncoder | None = None
+        self.feature_encoder: utils_module.BaseEncoder = feature_encoder
+        self.feature_encoders: dict[str, utils_module.BaseEncoder] = {}
+        self.label_encoder = None
 
     def fit(self, X, y, **kwargs):
         """Fit a multi-label encoder."""
         # unite the input into pandas types
-        X, y = utils.convert_inputs(X, y)
+        X, y = utils_module.convert_inputs(X, y)
         y = pd.DataFrame(y.rename('target'))
 
+        # Store feature names in for sklearn compatibility
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
+
         # apply one-hot-encoder on the label
-        self.label_encoder = encoders.OneHotEncoder(
+        enc = _get_encoders()
+        self.label_encoder = enc.OneHotEncoder(
             handle_missing='error',
             handle_unknown='error',
             cols=['target'],
@@ -111,10 +126,32 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         for class_name, label in labels.items():
             self.feature_encoders[class_name] = copy.deepcopy(self.feature_encoder).fit(X, label)
 
+        # Set feature_names_out_ for sklearn compatibility
+        self._set_feature_names_out()
+
+        return self
+
+    def _set_feature_names_out(self):
+        """Set feature_names_out_ based on the first encoder's output."""
+        if not self.feature_encoders:
+            return
+
+        # Get the first encoder to determine output columns
+        first_encoder = next(iter(self.feature_encoders.values()))
+        base_cols = [c for c in first_encoder.feature_names_in_ if c not in first_encoder.cols]
+
+        # Add encoded columns with class suffixes
+        encoded_cols = []
+        for class_name in self.feature_encoders.keys():
+            for col in first_encoder.cols:
+                encoded_cols.append(f"{col}_{class_name}")
+
+        self.feature_names_out_ = np.array(base_cols + encoded_cols)
+
     def transform(self, X, y=None):
         """Encode new data."""
         # unite the input into pandas types
-        X = utils.convert_input(X)
+        X = utils_module.convert_input(X)
 
         # initialization
         encoded = None
@@ -154,6 +191,35 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         """Fit encoder and encode the training data."""
         self.fit(X, y, **fit_params)
         return self.transform(X, y)
+
+    def get_feature_names_out(self, input_features=None):
+        """Get output feature names for transformation.
+
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Not used, present here for API consistency by convention.
+
+        Returns
+        -------
+        feature_names_out : ndarray of str objects
+            Transformed feature names.
+        """
+        if not hasattr(self, 'feature_names_out_'):
+            raise ValueError("Estimator has not been fitted yet.")
+        return self.feature_names_out_
+
+    def get_feature_names_in(self):
+        """Get input feature names.
+
+        Returns
+        -------
+        feature_names_in : ndarray of str objects
+            Input feature names.
+        """
+        if not hasattr(self, 'feature_names_in_'):
+            raise ValueError("Estimator has not been fitted yet.")
+        return np.array(self.feature_names_in_)
 
 
 class NestedCVWrapper(BaseEstimator, TransformerMixin):
@@ -274,6 +340,13 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
     def fit(self, X, y, **kwargs):
         """Fit on the base feature_encoder without nested cross validation."""
         self.feature_encoder.fit(X, y, **kwargs)
+        # Store feature names for sklearn compatibility
+        if hasattr(self.feature_encoder, 'feature_names_in_'):
+            self.feature_names_in_ = self.feature_encoder.feature_names_in_
+            self.n_features_in_ = self.feature_encoder.n_features_in_
+        if hasattr(self.feature_encoder, 'feature_names_out_'):
+            self.feature_names_out_ = self.feature_encoder.feature_names_out_
+        return self
 
     def transform(self, X):
         """Transform on the base feature_encoder without nested cross validation."""
@@ -299,7 +372,11 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
                  Transformed values with encoding applied.
                  Returns multiple arrays if X_test is not None
         """
-        X, y = utils.convert_inputs(X, y)
+        X, y = utils_module.convert_inputs(X, y)
+
+        # Store feature names for sklearn compatibility
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
 
         # Get out-of-fold encoding for the training data
         out_of_fold = pd.DataFrame()
@@ -313,6 +390,10 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
         self.feature_encoder = copy.deepcopy(self.feature_encoder)
         self.feature_encoder.fit(X, y)
 
+        # Store feature_names_out_ for sklearn compatibility
+        if hasattr(self.feature_encoder, 'feature_names_out_'):
+            self.feature_names_out_ = self.feature_encoder.feature_names_out_
+
         if X_test is None:
             return out_of_fold
         else:
@@ -323,3 +404,38 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
                 return encoded_data
             else:
                 return out_of_fold, self.feature_encoder.transform(X_test)
+
+    def get_feature_names_out(self, input_features=None):
+        """Get output feature names for transformation.
+
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Not used, present here for API consistency by convention.
+
+        Returns
+        -------
+        feature_names_out : ndarray of str objects
+            Transformed feature names.
+        """
+        if hasattr(self, 'feature_names_out_'):
+            return self.feature_names_out_
+        elif hasattr(self.feature_encoder, 'feature_names_out_'):
+            return self.feature_encoder.feature_names_out_
+        else:
+            raise ValueError("Estimator has not been fitted yet.")
+
+    def get_feature_names_in(self):
+        """Get input feature names.
+
+        Returns
+        -------
+        feature_names_in : ndarray of str objects
+            Input feature names.
+        """
+        if hasattr(self, 'feature_names_in_'):
+            return np.array(self.feature_names_in_)
+        elif hasattr(self.feature_encoder, 'feature_names_in_'):
+            return np.array(self.feature_encoder.feature_names_in_)
+        else:
+            raise ValueError("Estimator has not been fitted yet.")

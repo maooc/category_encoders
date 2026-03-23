@@ -17,7 +17,12 @@ from scipy.sparse import csr_matrix
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
 from sklearn.preprocessing import LabelEncoder
-from sklearn.utils import Tags
+
+try:
+    from sklearn.utils import Tags
+except ImportError:
+    # For sklearn < 1.6, Tags is not available
+    Tags = None
 
 __author__ = 'willmcginnis'
 
@@ -348,19 +353,36 @@ def get_docstring_output_shape(in_out_relation: EncodingRelation) -> str:
 
 
 @dataclass
-class EncoderTags(Tags):
-    """Custom Tags for encoders."""
+class EncoderTags:
+    """Custom Tags for encoders.
+    
+    For sklearn >= 1.6, this extends sklearn.utils.Tags.
+    For older versions, this is a standalone dataclass.
+    """
 
     predict_depends_on_y: bool = False
 
+    def __post_init__(self):
+        """Initialize nested tag objects for sklearn compatibility."""
+        # Initialize nested tag objects that sklearn expects
+        if not hasattr(self, 'target_tags'):
+            self.target_tags = type('TargetTags', (), {'required': False})()
+        if not hasattr(self, 'transformer_tags'):
+            self.transformer_tags = type('TransformerTags', (), {})()
+
     @classmethod
-    def from_sk_tags(cls, tags: Tags) -> EncoderTags:
+    def from_sk_tags(cls, tags) -> EncoderTags:
         """Initialize EncoderTags from given sklearn Tags."""
+        if Tags is None:
+            # For older sklearn, create basic tags
+            return cls(predict_depends_on_y=False)
+        
         as_dict = {
             field.name: getattr(tags, field.name)
-            for field in fields(tags)
+            for field in fields(tags) if hasattr(tags, field.name)
         }
         return cls(**as_dict)
+
 
 class BaseEncoder(BaseEstimator):
     """BaseEstimator class for all encoders.
@@ -386,6 +408,30 @@ class BaseEncoder(BaseEstimator):
         # Now invariant columns are detected by checking nunique() <= 1, which is
         # scale-independent and handles normalized/proportion values correctly.
     )
+
+    def __sklearn_tags__(self):
+        """Return sklearn estimator tags.
+        
+        This method is used by scikit-learn to determine the properties
+        of the estimator. Base encoder does not require target by default.
+        Subclasses can override this behavior.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags object with estimator metadata.
+        """
+        # For sklearn >= 1.6, use the new tags system
+        if hasattr(super(), '__sklearn_tags__'):
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        else:
+            # For older sklearn, create tags manually
+            tags = EncoderTags(predict_depends_on_y=False)
+        
+        # Base encoder does not require target by default
+        tags.target_tags.required = False
+        return tags
 
     def __init__(
         self,
@@ -563,6 +609,12 @@ class BaseEncoder(BaseEstimator):
         A fit is usually not necessary and if so a NotFittedError is raised.
         We just require a fit all the time and return the fitted output columns.
 
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Input feature names. Not used in this implementation but provided
+            for API compatibility with scikit-learn.
+
         Returns
         -------
         feature_names: np.ndarray
@@ -597,10 +649,17 @@ class BaseEncoder(BaseEstimator):
 class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
     """Mixin for supervised transformers (with target)."""
 
-    def __sklearn_tags__(self) -> EncoderTags:
+    def __sklearn_tags__(self):
         """Set scikit transformer tags."""
-        sk_tags = super().__sklearn_tags__()
-        tags = EncoderTags.from_sk_tags(sk_tags)
+        # For sklearn >= 1.6, use the new tags system
+        if hasattr(super(), '__sklearn_tags__'):
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        else:
+            # For older sklearn, create tags manually
+            tags = EncoderTags(predict_depends_on_y=False)
+        
+        # Mark as requiring target
         tags.target_tags.required = True
         return tags
 
@@ -652,6 +711,20 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
 
 class UnsupervisedTransformerMixin(sklearn.base.TransformerMixin):
     """Mixin for Transformers without target information."""
+
+    def __sklearn_tags__(self):
+        """Set scikit transformer tags."""
+        # For sklearn >= 1.6, use the new tags system
+        if hasattr(super(), '__sklearn_tags__'):
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+        else:
+            # For older sklearn, create tags manually
+            tags = EncoderTags(predict_depends_on_y=False)
+        
+        # Mark as not requiring target
+        tags.target_tags.required = False
+        return tags
 
     def transform(self, X: X_type, override_return_df: bool = False):
         """Perform the transformation to new categorical data.

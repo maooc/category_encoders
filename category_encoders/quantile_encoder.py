@@ -204,7 +204,7 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
 
 
 # todo does not fit in schema since it is an ensemble of other encoders
-class SummaryEncoder(BaseEstimator):
+class SummaryEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
     """Summary Encoding for categorical features.
 
     It's an encoder designed for creating richer representations by applying quantile
