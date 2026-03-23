@@ -423,10 +423,15 @@ class SummaryEncoder(BaseEstimator):
 
     def __sklearn_tags__(self) -> util.EncoderTags:
         """Set scikit transformer tags."""
-        sk_tags = super().__sklearn_tags__()
-        tags = util.EncoderTags.from_sk_tags(sk_tags)
-        tags.target_tags.required = True
-        return tags
+        if util._HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = util.EncoderTags.from_sk_tags(sk_tags)
+            tags.target_tags.required = True
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = True
+            return util.EncoderTags.from_sk_tags(tags_dict)
 
     def fit_transform(self, X: util.X_type, y: util.y_type | None = None):
         """Fit and transform using target.

@@ -14,7 +14,7 @@ import category_encoders.utils as util
 __author__ = 'willmcginnis', 'LiuShulun'
 
 
-class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
+class HashingEncoder(util.UnsupervisedTransformerMixin, util.BaseEncoder):
     """A multivariate hashing implementation with configurable dimensionality/precision.
 
     The advantage of this encoder is that it does not maintain a dictionary of observed categories.
@@ -28,6 +28,16 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
     see in :
     https://github.com/scikit-learn-contrib/categorical-encoding/issues/215
     https://docs.python.org/2/library/multiprocessing.html?highlight=process#windows
+
+    This encoder is fully compatible with scikit-learn's Pipeline and ColumnTransformer,
+    and supports the standard estimator interface including:
+    - feature_names_in_, feature_names_out_, n_features_in_
+    - get_feature_names_out()
+    - set_output() for pandas output configuration
+    - __sklearn_tags__() for estimator metadata
+
+    Note: HashingEncoder handles unknown values by design (no need for handle_unknown parameter)
+    and treats missing values as a valid category (no need for handle_missing parameter).
 
     Parameters
     ----------
@@ -137,8 +147,8 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             cols=cols,
             drop_invariant=drop_invariant,
             return_df=return_df,
-            handle_unknown='does not apply',
-            handle_missing='does not apply',
+            handle_unknown='value',
+            handle_missing='value',
         )
 
         if max_process not in range(1, 128):
@@ -166,6 +176,51 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
     def _fit(self, X, y=None, **kwargs):
         pass
 
+    def fit(self, X, y=None, **kwargs):
+        """Fits the encoder according to X and y.
+
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training vectors, where n_samples is the number of samples
+            and n_features is the number of features.
+        y : array-like, shape = [n_samples]
+            Target values. Ignored for HashingEncoder.
+
+        Returns
+        -------
+        self : encoder
+            Returns self.
+
+        """
+        X, y = util.convert_inputs(X, y)
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
+
+        self._dim = X.shape[1]
+        self._determine_fit_columns(X)
+
+        if not set(self.cols).issubset(X.columns):
+            raise ValueError('X does not contain the columns listed in cols')
+
+        self._fit(X, y, **kwargs)
+
+        X_transformed = self._transform(X, override_return_df=True)
+        
+        self.feature_names_out_ = X_transformed.columns.to_numpy()
+
+        if self.drop_invariant:
+            generated_cols = util.get_generated_cols(X, X_transformed, self.cols)
+            self.invariant_cols = [
+                x for x in generated_cols if X_transformed[x].nunique() <= 1
+            ]
+            self.feature_names_out_ = np.fromiter(
+                (x for x in self.feature_names_out_ if x not in self.invariant_cols),
+                dtype=self.feature_names_out_.dtype,
+            )
+
+        return self
+
     def _transform(self, X, override_return_df=False):
         """Perform the transformation to new categorical data.
 
@@ -182,15 +237,17 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         if self._dim is None:
             raise ValueError('Must train encoder before it can be used to transform data.')
 
-        # first check the type
         X = util.convert_input(X)
 
-        # then make sure that it is the right size
         if X.shape[1] != self._dim:
             raise ValueError(f'Unexpected input dimension {X.shape[1]}, expected {self._dim}')
 
         if not list(self.cols):
-            return X
+            output_format = self._resolve_output_format(override_return_df)
+            if output_format == "pandas":
+                return X
+            else:
+                return X.to_numpy()
 
         X = self.hashing_trick(
             X,
@@ -219,22 +276,13 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         np.ndarray
             Hashed data.
         """
-        # Calling getattr outside the loop saves some time in the loop
         hasher_constructor = getattr(hashlib, hash_method)
-        # Same when the call to getattr is implicit
         int_from_bytes = int.from_bytes
         result = np.zeros((np_df.shape[0], N), dtype='int')
         for i, row in enumerate(np_df):
             for val in row:
                 if val is not None:
                     hasher = hasher_constructor()
-                    # Computes an integer index from the hasher digest. The endianness is
-                    # "big" as the code used to read:
-                    # column_index = int(hasher.hexdigest(), 16) % N
-                    # which is implicitly considering the hexdigest to be big-endian,
-                    # even if the system is little-endian.
-                    # Building the index that way is about 30% faster than using the
-                    # hexdigest.
                     hasher.update(bytes(str(val), 'utf-8'))
                     column_index = int_from_bytes(hasher.digest(), byteorder='big') % N
                     result[i, column_index] += 1

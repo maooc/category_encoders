@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import copy
+import warnings
 
+import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import StratifiedKFold
 
 import category_encoders as encoders
@@ -25,6 +28,12 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
     The implementation is experimental and the API may change in the future.
     The order of the returned features may change in the future.
 
+    This wrapper is fully compatible with scikit-learn's Pipeline and ColumnTransformer,
+    and supports the standard estimator interface including:
+    - feature_names_in_, feature_names_out_, n_features_in_
+    - get_feature_names_out()
+    - set_output() for pandas output configuration
+    - __sklearn_tags__() for estimator metadata
 
     Parameters
     ----------
@@ -87,14 +96,85 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         self.feature_encoder: utils.BaseEncoder = feature_encoder
         self.feature_encoders: dict[str, utils.BaseEncoder] = {}
         self.label_encoder: encoders.OneHotEncoder | None = None
+        self._sklearn_output_config = {}
+        self._is_fitted = False
+
+    def _more_tags(self) -> dict:
+        """Provide sklearn tags for sklearn < 1.6 compatibility."""
+        return {"requires_y": True}
+
+    def __sklearn_tags__(self) -> utils.EncoderTags:
+        """Set scikit transformer tags for the wrapper.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags indicating this is a supervised transformer.
+        """
+        if utils._HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = utils.EncoderTags.from_sk_tags(sk_tags)
+            tags.target_tags.required = True
+            tags.estimator_type = "transformer"
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = True
+            return utils.EncoderTags.from_sk_tags(tags_dict)
+    
+    def set_output(self, *, transform: str | None = None) -> "PolynomialWrapper":
+        """Set the output container for transform.
+        
+        This method enables the wrapper to output pandas DataFrames when
+        transform is called, following sklearn's set_output API.
+        
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of transform.
+            - "default": Default output format
+            - "pandas": Always output pandas DataFrame
+            
+        Returns
+        -------
+        self : PolynomialWrapper
+            Returns self for method chaining.
+        """
+        if transform is None:
+            return self
+            
+        if transform not in ("default", "pandas"):
+            raise ValueError(
+                f"transform must be 'default' or 'pandas', got {transform!r}"
+            )
+        
+        self._sklearn_output_config["transform"] = transform
+        return self
 
     def fit(self, X, y, **kwargs):
-        """Fit a multi-label encoder."""
-        # unite the input into pandas types
+        """Fit a multi-label encoder.
+        
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training data.
+        y : array-like, shape = [n_samples]
+            Target values with multiple classes.
+        **kwargs : dict
+            Additional fit parameters.
+            
+        Returns
+        -------
+        self : PolynomialWrapper
+            Returns self for method chaining.
+        """
         X, y = utils.convert_inputs(X, y)
+        
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
+        
         y = pd.DataFrame(y.rename('target'))
 
-        # apply one-hot-encoder on the label
         self.label_encoder = encoders.OneHotEncoder(
             handle_missing='error',
             handle_unknown='error',
@@ -106,24 +186,46 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         labels.columns = [column[7:] for column in labels.columns]
         labels = labels.iloc[:, 1:]  # drop one label
 
-        # train the feature encoders, it is important to reset feature encoders first
         self.feature_encoders = {}
         for class_name, label in labels.items():
             self.feature_encoders[class_name] = copy.deepcopy(self.feature_encoder).fit(X, label)
+        
+        self._is_fitted = True
+        
+        X_transformed = self.transform(X, y)
+        self.feature_names_out_ = X_transformed.columns.to_numpy()
+        
+        return self
 
     def transform(self, X, y=None):
-        """Encode new data."""
-        # unite the input into pandas types
+        """Encode new data.
+        
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Data to transform.
+        y : array-like, shape = [n_samples], optional
+            Target values. If provided, used for certain supervised encoders.
+            
+        Returns
+        -------
+        result : DataFrame
+            Transformed data with encoded features.
+        """
         X = utils.convert_input(X)
 
-        # initialization
         encoded = None
         feature_encoder = None
         all_new_features = pd.DataFrame()
 
-        # transform the features
         if y is not None:
-            y = self.label_encoder.transform(pd.DataFrame({'target': y}))
+            if isinstance(y, pd.DataFrame):
+                y_df = y
+            elif isinstance(y, pd.Series):
+                y_df = pd.DataFrame({'target': y}, index=X.index)
+            else:
+                y_df = pd.DataFrame({'target': y}, index=X.index)
+            y = self.label_encoder.transform(y_df)
         for class_name, feature_encoder in self.feature_encoders.items():
             if y is not None:
                 y_transform = y[f'target_{class_name}']
@@ -131,7 +233,6 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
                 y_transform = None
             encoded = feature_encoder.transform(X, y_transform)
 
-            # decorate the encoded features with the label class suffix
             new_features = encoded[feature_encoder.cols]
             new_features.columns = [
                 str(column) + '_' + class_name for column in new_features.columns
@@ -139,7 +240,6 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
 
             all_new_features = pd.concat((all_new_features, new_features), axis=1)
 
-        # add features that were not encoded
         result = pd.concat(
             (
                 encoded[encoded.columns[~encoded.columns.isin(feature_encoder.cols)]],
@@ -151,9 +251,82 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         return result
 
     def fit_transform(self, X, y=None, **fit_params):
-        """Fit encoder and encode the training data."""
+        """Fit encoder and encode the training data.
+        
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training data.
+        y : array-like, shape = [n_samples]
+            Target values. Required for supervised encoders.
+        **fit_params : dict
+            Additional fit parameters.
+            
+        Returns
+        -------
+        result : DataFrame
+            Transformed training data.
+        """
+        if y is None:
+            raise TypeError('fit_transform() missing required argument: y')
         self.fit(X, y, **fit_params)
         return self.transform(X, y)
+    
+    def get_feature_names_out(self, input_features=None) -> np.ndarray:
+        """Get the names of all transformed / added columns.
+
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Input feature names. This parameter is ignored but kept for sklearn
+            compatibility.
+
+        Returns
+        -------
+        feature_names: np.ndarray
+            A numpy array with all feature names transformed or added.
+
+        Raises
+        ------
+        NotFittedError
+            If the wrapper has not been fitted yet.
+        """
+        if not self._is_fitted:
+            raise NotFittedError('PolynomialWrapper has to be fitted to return feature names.')
+        
+        out_feats = getattr(self, 'feature_names_out_', None)
+        if out_feats is None:
+            raise NotFittedError('PolynomialWrapper has to be fitted to return feature names.')
+        
+        if input_features is not None:
+            input_features = np.asarray(input_features, dtype=object)
+            if not np.array_equal(input_features, self.feature_names_in_):
+                warnings.warn(
+                    "input_features is not equal to feature_names_in_. "
+                    "The output feature names are determined during fit and "
+                    "input_features is ignored.",
+                    UserWarning,
+                    stacklevel=2
+                )
+        
+        return out_feats.copy()
+    
+    def get_feature_names_in(self) -> np.ndarray:
+        """Get the names of all input columns present when fitting.
+
+        Returns
+        -------
+        feature_names: np.ndarray
+            A numpy array with all input feature names.
+
+        Raises
+        ------
+        NotFittedError
+            If the wrapper has not been fitted yet.
+        """
+        if not self._is_fitted:
+            raise NotFittedError('PolynomialWrapper has to be fitted to return feature names.')
+        return np.array(self.feature_names_in_)
 
 
 class NestedCVWrapper(BaseEstimator, TransformerMixin):
@@ -195,6 +368,12 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
     Based on the empirical results, only LeaveOneOutEncoder benefits greatly from this wrapper.
     The remaining encoders can be used without this wrapper.
 
+    This wrapper is fully compatible with scikit-learn's Pipeline and ColumnTransformer,
+    and supports the standard estimator interface including:
+    - feature_names_in_, feature_names_out_, n_features_in_
+    - get_feature_names_out()
+    - set_output() for pandas output configuration
+    - __sklearn_tags__() for estimator metadata
 
     Parameters
     ----------
@@ -265,43 +444,145 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
         self.__name__ = feature_encoder.__class__.__name__
         self.shuffle = shuffle
         self.random_state = random_state
+        self._sklearn_output_config = {}
+        self._is_fitted = False
 
         if isinstance(cv, int):
             self.cv = StratifiedKFold(n_splits=cv, shuffle=shuffle, random_state=random_state)
         else:
             self.cv = cv
 
+    def _more_tags(self) -> dict:
+        """Provide sklearn tags for sklearn < 1.6 compatibility."""
+        return {"requires_y": True}
+
+    def __sklearn_tags__(self) -> utils.EncoderTags:
+        """Set scikit transformer tags for the wrapper.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags indicating this is a supervised transformer.
+        """
+        if utils._HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = utils.EncoderTags.from_sk_tags(sk_tags)
+            tags.target_tags.required = True
+            tags.estimator_type = "transformer"
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = True
+            return utils.EncoderTags.from_sk_tags(tags_dict)
+    
+    def set_output(self, *, transform: str | None = None) -> "NestedCVWrapper":
+        """Set the output container for transform.
+        
+        This method enables the wrapper to output pandas DataFrames when
+        transform is called, following sklearn's set_output API.
+        
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of transform.
+            - "default": Default output format
+            - "pandas": Always output pandas DataFrame
+            
+        Returns
+        -------
+        self : NestedCVWrapper
+            Returns self for method chaining.
+        """
+        if transform is None:
+            return self
+            
+        if transform not in ("default", "pandas"):
+            raise ValueError(
+                f"transform must be 'default' or 'pandas', got {transform!r}"
+            )
+        
+        self._sklearn_output_config["transform"] = transform
+        return self
+
     def fit(self, X, y, **kwargs):
-        """Fit on the base feature_encoder without nested cross validation."""
+        """Fit on the base feature_encoder without nested cross validation.
+        
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training data.
+        y : array-like, shape = [n_samples]
+            Target values.
+        **kwargs : dict
+            Additional fit parameters.
+            
+        Returns
+        -------
+        self : NestedCVWrapper
+            Returns self for method chaining.
+        """
+        X, y = utils.convert_inputs(X, y)
+        
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
+        
         self.feature_encoder.fit(X, y, **kwargs)
+        self._is_fitted = True
+        
+        self.feature_names_out_ = self.feature_encoder.get_feature_names_out()
+        
+        return self
 
     def transform(self, X):
-        """Transform on the base feature_encoder without nested cross validation."""
+        """Transform on the base feature_encoder without nested cross validation.
+        
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Data to transform.
+            
+        Returns
+        -------
+        result : DataFrame or ndarray
+            Transformed data.
+        """
         return self.feature_encoder.transform(X)
 
     def fit_transform(self, X, y=None, X_test=None, groups=None, **fit_params):
         """Unbiased encodings from a supervised encoder and inference on test set.
 
-        :param X: array-like, shape = [n_samples, n_features]
-                  Training vectors for the supervised encoder,
-                  where n_samples is the number of samples
-                  and n_features is the number of features.
-        :param y: array-like, shape = [n_samples]
-                  Target values for the supervised encoder.
-        :param X_test, optional: array-like, shape = [m_samples, n_features]
-                       or a tuple of array-likes (X_test, X_valid...)
-                       Vectors to be used for inference by an encoder
-                       (e.g. test or validation sets) trained on the
-                       full X & y sets. No nested folds are used here
-        :param groups: Groups to be passed to the cv method, e.g. for GroupKFold
-        :param fit_params:
-        :return: array, shape = [n_samples, n_numeric + N]
-                 Transformed values with encoding applied.
-                 Returns multiple arrays if X_test is not None
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training vectors for the supervised encoder,
+            where n_samples is the number of samples
+            and n_features is the number of features.
+        y : array-like, shape = [n_samples]
+            Target values for the supervised encoder.
+        X_test, optional : array-like, shape = [m_samples, n_features]
+            or a tuple of array-likes (X_test, X_valid...)
+            Vectors to be used for inference by an encoder
+            (e.g. test or validation sets) trained on the
+            full X & y sets. No nested folds are used here
+        groups : array-like, optional
+            Groups to be passed to the cv method, e.g. for GroupKFold
+        **fit_params : dict
+            Additional fit parameters.
+            
+        Returns
+        -------
+        result : array or DataFrame, shape = [n_samples, n_numeric + N]
+            Transformed values with encoding applied.
+            Returns multiple arrays if X_test is not None
         """
+        if y is None:
+            raise TypeError('fit_transform() missing required argument: y')
+            
         X, y = utils.convert_inputs(X, y)
+        
+        self.feature_names_in_ = X.columns.tolist()
+        self.n_features_in_ = len(self.feature_names_in_)
 
-        # Get out-of-fold encoding for the training data
         out_of_fold = pd.DataFrame()
 
         for trn_idx, oof_idx in self.cv.split(X, y, groups):
@@ -309,9 +590,11 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
             feature_encoder.fit(X.iloc[trn_idx], y.iloc[trn_idx])
             out_of_fold = pd.concat([out_of_fold, feature_encoder.transform(X.iloc[oof_idx])])
 
-        # Train the encoder on all the training data for testing data
         self.feature_encoder = copy.deepcopy(self.feature_encoder)
         self.feature_encoder.fit(X, y)
+        
+        self._is_fitted = True
+        self.feature_names_out_ = self.feature_encoder.get_feature_names_out()
 
         if X_test is None:
             return out_of_fold
@@ -323,3 +606,59 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
                 return encoded_data
             else:
                 return out_of_fold, self.feature_encoder.transform(X_test)
+    
+    def get_feature_names_out(self, input_features=None) -> np.ndarray:
+        """Get the names of all transformed / added columns.
+
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Input feature names. This parameter is ignored but kept for sklearn
+            compatibility.
+
+        Returns
+        -------
+        feature_names: np.ndarray
+            A numpy array with all feature names transformed or added.
+
+        Raises
+        ------
+        NotFittedError
+            If the wrapper has not been fitted yet.
+        """
+        if not self._is_fitted:
+            raise NotFittedError('NestedCVWrapper has to be fitted to return feature names.')
+        
+        out_feats = getattr(self, 'feature_names_out_', None)
+        if out_feats is None:
+            raise NotFittedError('NestedCVWrapper has to be fitted to return feature names.')
+        
+        if input_features is not None:
+            input_features = np.asarray(input_features, dtype=object)
+            if not np.array_equal(input_features, self.feature_names_in_):
+                warnings.warn(
+                    "input_features is not equal to feature_names_in_. "
+                    "The output feature names are determined during fit and "
+                    "input_features is ignored.",
+                    UserWarning,
+                    stacklevel=2
+                )
+        
+        return out_feats.copy()
+    
+    def get_feature_names_in(self) -> np.ndarray:
+        """Get the names of all input columns present when fitting.
+
+        Returns
+        -------
+        feature_names: np.ndarray
+            A numpy array with all input feature names.
+
+        Raises
+        ------
+        NotFittedError
+            If the wrapper has not been fitted yet.
+        """
+        if not self._is_fitted:
+            raise NotFittedError('NestedCVWrapper has to be fitted to return feature names.')
+        return np.array(self.feature_names_in_)

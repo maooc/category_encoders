@@ -447,7 +447,8 @@ class JamesSteinEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
                     # Literature reference for the clipping:
                     #   Estimates of Income for Small Places: An Application of James-Stein
                     #   Procedures to Census Data (Fay & Harriout, 1979), page 270.
-                    B = (K - 3) * sigma_k**2 / ((K - 1) * (sigma**2 + sigma_k**2))
+                    with np.errstate(under='ignore'):
+                        B = (K - 3) * sigma_k**2 / ((K - 1) * (sigma**2 + sigma_k**2))
                     B = B.clip(0, 1)
                     y_k = mu + (1 - B) * (mu_k - mu)
 

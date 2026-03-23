@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import warnings
 from abc import abstractmethod
-from dataclasses import dataclass, fields
 from enum import Enum, auto
 from typing import Hashable, Sequence
 
@@ -17,7 +16,18 @@ from scipy.sparse import csr_matrix
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
 from sklearn.preprocessing import LabelEncoder
-from sklearn.utils import Tags
+
+try:
+    from sklearn.utils._set_output import _SetOutputMixin
+    _HAS_SET_OUTPUT_MIXIN = True
+except ImportError:
+    _HAS_SET_OUTPUT_MIXIN = False
+
+try:
+    from sklearn.utils import Tags
+    _HAS_TAGS_CLASS = True
+except ImportError:
+    _HAS_TAGS_CLASS = False
 
 __author__ = 'willmcginnis'
 
@@ -347,25 +357,89 @@ def get_docstring_output_shape(in_out_relation: EncodingRelation) -> str:
         return 'M features (M can be anything)'
 
 
-@dataclass
-class EncoderTags(Tags):
-    """Custom Tags for encoders."""
+if _HAS_TAGS_CLASS:
+    from dataclasses import dataclass, fields
 
-    predict_depends_on_y: bool = False
+    @dataclass
+    class EncoderTags(Tags):
+        """Custom Tags for encoders."""
 
-    @classmethod
-    def from_sk_tags(cls, tags: Tags) -> EncoderTags:
-        """Initialize EncoderTags from given sklearn Tags."""
-        as_dict = {
-            field.name: getattr(tags, field.name)
-            for field in fields(tags)
-        }
-        return cls(**as_dict)
+        predict_depends_on_y: bool = False
+
+        @classmethod
+        def from_sk_tags(cls, tags: Tags) -> "EncoderTags":
+            """Initialize EncoderTags from given sklearn Tags."""
+            as_dict = {
+                field.name: getattr(tags, field.name)
+                for field in fields(tags)
+            }
+            return cls(**as_dict)
+else:
+    class _TargetTags:
+        """Fallback target tags for sklearn < 1.6."""
+        def __init__(self):
+            self.required = False
+
+    class EncoderTags:
+        """Custom Tags for encoders (fallback for sklearn < 1.6)."""
+
+        def __init__(self):
+            self.predict_depends_on_y = False
+            self.estimator_type = "transformer"
+            self.target_tags = _TargetTags()
+
+        @classmethod
+        def from_sk_tags(cls, tags_dict: dict) -> "EncoderTags":
+            """Initialize EncoderTags from given sklearn tags dict."""
+            instance = cls()
+            for key, value in tags_dict.items():
+                if key == "requires_y":
+                    instance.target_tags.required = value
+                else:
+                    setattr(instance, key, value)
+            return instance
+
+
+def _get_output_config(transformer, method_name: str = "transform") -> str:
+    """Get the output configuration for a transformer.
+    
+    This function checks if the transformer has an output configuration set
+    via set_output() or if the global sklearn config is set.
+    
+    Parameters
+    ----------
+    transformer : estimator
+        The transformer to check.
+    method_name : str, default="transform"
+        The method name to check for output config.
+        
+    Returns
+    -------
+    str
+        The output format: "default", "pandas", or "polars".
+    """
+    if hasattr(transformer, '_sklearn_output_config'):
+        config = transformer._sklearn_output_config
+        if method_name in config:
+            return config[method_name]
+    
+    try:
+        from sklearn import get_config
+        return get_config().get('transform_output', 'default')
+    except (ImportError, AttributeError):
+        return 'default'
+
 
 class BaseEncoder(BaseEstimator):
     """BaseEstimator class for all encoders.
 
     This follows the sklearn estimator / transformer pattern.
+    
+    This base class provides:
+    - Standard sklearn estimator interface (fit, transform, fit_transform)
+    - Feature name management (feature_names_in_, feature_names_out_, get_feature_names_out)
+    - Output configuration support (set_output for pandas output)
+    - sklearn Tags for estimator metadata
     """
 
     _dim: int | None
@@ -380,6 +454,7 @@ class BaseEncoder(BaseEstimator):
     return_df: bool
     supervised: bool
     encoding_relation: EncodingRelation
+    _sklearn_output_config: dict
 
     INVARIANCE_THRESHOLD = (
         10e-5  # Deprecated: previously used as a variance threshold for invariant detection.
@@ -436,6 +511,90 @@ class BaseEncoder(BaseEstimator):
         self.handle_unknown = handle_unknown
         self.handle_missing = handle_missing
         self._dim = None
+        self._sklearn_output_config = {}
+
+    def _more_tags(self) -> dict:
+        """Provide sklearn tags for sklearn < 1.6 compatibility."""
+        tags = {
+            "requires_y": self.supervised if hasattr(self, 'supervised') else False,
+        }
+        return tags
+
+    def __sklearn_tags__(self) -> EncoderTags:
+        """Set scikit transformer tags.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags describing the encoder's capabilities.
+        """
+        if _HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+            tags.estimator_type = "transformer"
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = self.supervised if hasattr(self, 'supervised') else False
+            return EncoderTags.from_sk_tags(tags_dict)
+    
+    def set_output(self, *, transform: str | None = None) -> "BaseEncoder":
+        """Set the output container for transform.
+        
+        This method enables the encoder to output pandas DataFrames when
+        transform is called, following sklearn's set_output API.
+        
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of transform.
+            - "default": Default output format (numpy array if return_df=False, else DataFrame)
+            - "pandas": Always output pandas DataFrame
+            
+        Returns
+        -------
+        self : estimator
+            Returns self for method chaining.
+            
+        Examples
+        --------
+        >>> from category_encoders import OrdinalEncoder
+        >>> encoder = OrdinalEncoder().set_output(transform="pandas")
+        >>> # Now transform will always return a DataFrame
+        """
+        if transform is None:
+            return self
+            
+        if transform not in ("default", "pandas"):
+            raise ValueError(
+                f"transform must be 'default' or 'pandas', got {transform!r}"
+            )
+        
+        self._sklearn_output_config["transform"] = transform
+        return self
+    
+    def _resolve_output_format(self, override_return_df: bool = False) -> str:
+        """Resolve the output format based on configuration.
+        
+        Priority order:
+        1. override_return_df=True -> always DataFrame
+        2. set_output(transform="pandas") -> DataFrame
+        3. global sklearn config transform_output="pandas" -> DataFrame
+        4. self.return_df -> DataFrame if True, else numpy array
+        
+        Returns
+        -------
+        str
+            "pandas" or "numpy"
+        """
+        if override_return_df:
+            return "pandas"
+        
+        output_config = _get_output_config(self, "transform")
+        if output_config == "pandas":
+            return "pandas"
+        
+        return "pandas" if self.return_df else "numpy"
 
     def fit(self, X: X_type, y: y_type | None = None, **kwargs):
         """Fits the encoder according to X and y.
@@ -524,7 +683,8 @@ class BaseEncoder(BaseEstimator):
         if self.drop_invariant:
             df = df.drop(columns=self.invariant_cols)
 
-        if self.return_df or override_return_df:
+        output_format = self._resolve_output_format(override_return_df)
+        if output_format == "pandas":
             return df
         else:
             return df.to_numpy()
@@ -558,10 +718,11 @@ class BaseEncoder(BaseEstimator):
     def get_feature_names_out(self, input_features=None) -> np.ndarray:
         """Get the names of all transformed / added columns.
 
-        Note that in sklearn the get_feature_names_out function takes the feature_names_in
-        as an argument and determines the output feature names using the input.
-        A fit is usually not necessary and if so a NotFittedError is raised.
-        We just require a fit all the time and return the fitted output columns.
+        Parameters
+        ----------
+        input_features : array-like of str or None, default=None
+            Input feature names. This parameter is ignored but kept for sklearn
+            compatibility. The output feature names are determined during fit.
 
         Returns
         -------
@@ -570,12 +731,27 @@ class BaseEncoder(BaseEstimator):
             Note: potentially dropped features (because the feature is constant/invariant)
             are not included!
 
+        Raises
+        ------
+        NotFittedError
+            If the encoder has not been fitted yet.
         """
         out_feats = getattr(self, 'feature_names_out_', None)
         if not isinstance(out_feats, np.ndarray):
             raise NotFittedError('Estimator has to be fitted to return feature names.')
-        else:
-            return out_feats
+        
+        if input_features is not None:
+            input_features = np.asarray(input_features, dtype=object)
+            if not np.array_equal(input_features, self.feature_names_in_):
+                warnings.warn(
+                    "input_features is not equal to feature_names_in_. "
+                    "The output feature names are determined during fit and "
+                    "input_features is ignored.",
+                    UserWarning,
+                    stacklevel=2
+                )
+        
+        return out_feats.copy()
 
     def get_feature_names_in(self) -> np.ndarray:
         """Get the names of all input columns present when fitting.
@@ -595,14 +771,42 @@ class BaseEncoder(BaseEstimator):
 
 
 class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
-    """Mixin for supervised transformers (with target)."""
+    """Mixin for supervised transformers (with target).
+    
+    This mixin provides the transform and fit_transform methods for supervised
+    encoders that require a target variable during fitting.
+    
+    Supervised encoders use the target variable to create meaningful encodings
+    that capture the relationship between categorical features and the target.
+    
+    Key behaviors:
+    - fit() requires y to be provided
+    - transform() can optionally accept y for certain encoders (e.g., LeaveOneOutEncoder)
+    - fit_transform() uses y for both fitting and transforming
+    """
+
+    def _more_tags(self) -> dict:
+        """Provide sklearn tags for sklearn < 1.6 compatibility."""
+        return {"requires_y": True}
 
     def __sklearn_tags__(self) -> EncoderTags:
-        """Set scikit transformer tags."""
-        sk_tags = super().__sklearn_tags__()
-        tags = EncoderTags.from_sk_tags(sk_tags)
-        tags.target_tags.required = True
-        return tags
+        """Set scikit transformer tags for supervised encoders.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags indicating this encoder requires a target variable.
+        """
+        if _HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+            tags.target_tags.required = True
+            tags.estimator_type = "transformer"
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = True
+            return EncoderTags.from_sk_tags(tags_dict)
 
     def transform(self, X: X_type, y: y_type | None = None, override_return_df: bool = False):
         """Perform the transformation to new categorical data.
@@ -614,9 +818,12 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
         Parameters
         ----------
         X : array-like, shape = [n_samples, n_features]
+            The data to transform.
         y : array-like, shape = [n_samples] or None
+            Target values. Some supervised encoders (like LeaveOneOutEncoder)
+            can use y during transform for better regularization.
         override_return_df : bool
-            override self.return_df to force to return a data frame
+            Override self.return_df to force returning a DataFrame.
 
         Returns
         -------
@@ -624,14 +831,17 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
             Transformed values with encoding applied.
 
         """
-        # first check the type
         X, y = convert_inputs(X, y, deep=True)
         self._check_transform_inputs(X)
-        if y is not None and self.lab_encoder_ is not None:
+        if y is not None and hasattr(self, 'lab_encoder_') and self.lab_encoder_ is not None:
             y = pd.Series(self.lab_encoder_.transform(y), index=y.index)
 
         if not list(self.cols):
-            return X
+            output_format = self._resolve_output_format(override_return_df)
+            if output_format == "pandas":
+                return X
+            else:
+                return X.to_numpy()
 
         X = self._transform(X, y)
 
@@ -643,15 +853,72 @@ class SupervisedTransformerMixin(sklearn.base.TransformerMixin):
     def fit_transform(self, X: X_type, y: y_type | None = None, **fit_params):
         """Fit and transform using the target information.
 
-        This also uses the target for transforming, not only for training.
+        This method fits the encoder and then transforms the data using
+        the target information. For supervised encoders, this is the
+        recommended way to transform training data.
+
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training data.
+        y : array-like, shape = [n_samples]
+            Target values. Required for supervised encoders.
+        **fit_params : dict
+            Additional fit parameters.
+
+        Returns
+        -------
+        X_transformed : array or DataFrame
+            Transformed training data.
+            
+        Raises
+        ------
+        TypeError
+            If y is not provided.
         """
         if y is None:
-            raise TypeError('fit_transform() missing argument: ' 'y' '')
+            raise TypeError('fit_transform() missing required argument: y')
         return self.fit(X, y, **fit_params).transform(X, y)
 
 
 class UnsupervisedTransformerMixin(sklearn.base.TransformerMixin):
-    """Mixin for Transformers without target information."""
+    """Mixin for Transformers without target information.
+    
+    This mixin provides the transform method for unsupervised encoders
+    that do not require a target variable during fitting.
+    
+    Unsupervised encoders create encodings based solely on the categorical
+    features themselves, without using target information. Examples include
+    OneHotEncoder, OrdinalEncoder, and BinaryEncoder.
+    
+    Key behaviors:
+    - fit() does not require y
+    - transform() does not accept y
+    - fit_transform() does not require y
+    """
+
+    def _more_tags(self) -> dict:
+        """Provide sklearn tags for sklearn < 1.6 compatibility."""
+        return {"requires_y": False}
+
+    def __sklearn_tags__(self) -> EncoderTags:
+        """Set scikit transformer tags for unsupervised encoders.
+        
+        Returns
+        -------
+        EncoderTags
+            Tags indicating this encoder does not require a target variable.
+        """
+        if _HAS_TAGS_CLASS:
+            sk_tags = super().__sklearn_tags__()
+            tags = EncoderTags.from_sk_tags(sk_tags)
+            tags.target_tags.required = False
+            tags.estimator_type = "transformer"
+            return tags
+        else:
+            tags_dict = self._get_tags()
+            tags_dict["requires_y"] = False
+            return EncoderTags.from_sk_tags(tags_dict)
 
     def transform(self, X: X_type, override_return_df: bool = False):
         """Perform the transformation to new categorical data.
@@ -659,24 +926,46 @@ class UnsupervisedTransformerMixin(sklearn.base.TransformerMixin):
         Parameters
         ----------
         X : array-like, shape = [n_samples, n_features]
+            The data to transform.
         override_return_df : bool
-            override self.return_df to force to return a data frame
+            Override self.return_df to force returning a DataFrame.
 
         Returns
         -------
         p : array or DataFrame, shape = [n_samples, n_features_out]
             Transformed values with encoding applied.
-
         """
-        # first check the type
         X = convert_input(X, deep=True)
         self._check_transform_inputs(X)
 
         if not list(self.cols):
-            return X
+            output_format = self._resolve_output_format(override_return_df)
+            if output_format == "pandas":
+                return X
+            else:
+                return X.to_numpy()
 
         X = self._transform(X)
         return self._drop_invariants(X, override_return_df)
 
     @abstractmethod
     def _transform(self, X: pd.DataFrame) -> pd.DataFrame: ...
+    
+    def fit_transform(self, X: X_type, y: y_type | None = None, **fit_params):
+        """Fit and transform the data.
+
+        Parameters
+        ----------
+        X : array-like, shape = [n_samples, n_features]
+            Training data.
+        y : array-like, shape = [n_samples], optional
+            Target values. Ignored for unsupervised encoders.
+        **fit_params : dict
+            Additional fit parameters.
+
+        Returns
+        -------
+        X_transformed : array or DataFrame
+            Transformed data.
+        """
+        return self.fit(X, y, **fit_params).transform(X)
